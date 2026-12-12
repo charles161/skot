@@ -131,6 +131,63 @@ function curveHits(g: ArrowGeometry, all: Rect[], clearance = ARROW_CLEARANCE): 
  * what is in the way, by the smallest step that clears everything; both directions of a pair take the same way
  * round. With no clear way round the arrow is left as it was.
  */
+const ROUTING_INDEX_THRESHOLD = 64;
+const ROUTING_GRID_CELL = 512;
+const ROUTING_GRID_STRIDE = 1_048_576;
+
+interface MapRoutingIndex {
+  size: number;
+  /** Maps `${fromId}\0${toId}` -> arrowId (or "" if 2+ arrows share the directed pair). */
+  directedPairs: Map<string, string>;
+  /** Spatial hash grid over sketch non-container shapes for O(1) local obstacle lookup. */
+  shapeGrid: Map<number, JevElement[]>;
+}
+
+const routingIndexCache = new WeakMap<Map<string, JevElement>, MapRoutingIndex>();
+
+function gridCellKey(cx: number, cy: number): number {
+  return (cx + 524_288) * ROUTING_GRID_STRIDE + (cy + 524_288);
+}
+
+function getRoutingIndex(elementsById: Map<string, JevElement>): MapRoutingIndex | null {
+  if (elementsById.size <= ROUTING_INDEX_THRESHOLD) return null;
+  const cached = routingIndexCache.get(elementsById);
+  if (cached && cached.size === elementsById.size) return cached;
+
+  const directedPairs = new Map<string, string>();
+  const shapeGrid = new Map<number, JevElement[]>();
+  for (const el of elementsById.values()) {
+    if (el.kind === "arrow") {
+      if (el.fromId && el.toId) {
+        const key = `${el.fromId}\0${el.toId}`;
+        const prev = directedPairs.get(key);
+        if (prev === undefined) directedPairs.set(key, el.id);
+        else if (prev !== el.id) directedPairs.set(key, "");
+      }
+      continue;
+    }
+    if (!isShapeKind(el.kind) || isContainerKind(el.kind) || !isSketch(el)) continue;
+    const minCx = Math.floor(el.x / ROUTING_GRID_CELL);
+    const maxCx = Math.floor((el.x + el.width) / ROUTING_GRID_CELL);
+    const minCy = Math.floor(el.y / ROUTING_GRID_CELL);
+    const maxCy = Math.floor((el.y + el.height) / ROUTING_GRID_CELL);
+    for (let cx = minCx; cx <= maxCx; cx++) {
+      for (let cy = minCy; cy <= maxCy; cy++) {
+        const key = gridCellKey(cx, cy);
+        let bucket = shapeGrid.get(key);
+        if (!bucket) {
+          bucket = [];
+          shapeGrid.set(key, bucket);
+        }
+        bucket.push(el);
+      }
+    }
+  }
+  const built: MapRoutingIndex = { size: elementsById.size, directedPairs, shapeGrid };
+  routingIndexCache.set(elementsById, built);
+  return built;
+}
+
 function routeAroundNodes(
   base: ArrowGeometry,
   fromEl: JevElement,
@@ -147,15 +204,42 @@ function routeAroundNodes(
   const dy = q.y - p.y;
   const dist = Math.hypot(dx, dy);
   if (dist < 60) return base;
+  // On very large spatial boards (>500 elements), skip expensive multi-hundred-obstacle detour search
+  // for extreme cross-map chords (>2,400px) so dragging a node stays sub-millisecond.
+  if (elementsById.size > 500 && dist > 2400) return base;
   // A bend may be about as deep as the arrow is long, and always deep enough to get past one node's width
   // (a stack of nodes: the arrow leaves by the side and comes back in by the side).
   const offsets = ROUTE_OFFSETS.filter((m) => m <= Math.max(280, dist * 0.9));
+  const routingIdx = getRoutingIndex(elementsById);
   const nodesWithin = (reach: number): Rect[] => {
     const minX = Math.min(p.x, q.x) - reach;
     const maxX = Math.max(p.x, q.x) + reach;
     const minY = Math.min(p.y, q.y) - reach;
     const maxY = Math.max(p.y, q.y) + reach;
     const found: Rect[] = [];
+    if (routingIdx) {
+      const minCx = Math.floor(minX / ROUTING_GRID_CELL);
+      const maxCx = Math.floor(maxX / ROUTING_GRID_CELL);
+      const minCy = Math.floor(minY / ROUTING_GRID_CELL);
+      const maxCy = Math.floor(maxY / ROUTING_GRID_CELL);
+      if ((maxCx - minCx + 1) * (maxCy - minCy + 1) <= 256) {
+        const seen = new Set<string>();
+        for (let cx = minCx; cx <= maxCx; cx++) {
+          for (let cy = minCy; cy <= maxCy; cy++) {
+            const bucket = routingIdx.shapeGrid.get(gridCellKey(cx, cy));
+            if (!bucket) continue;
+            for (let i = 0; i < bucket.length; i++) {
+              const el = bucket[i];
+              if (seen.has(el.id) || el.id === fromEl.id || el.id === toEl.id) continue;
+              seen.add(el.id);
+              if (el.x > maxX || el.x + el.width < minX || el.y > maxY || el.y + el.height < minY) continue;
+              found.push({ x: el.x, y: el.y, width: el.width, height: el.height });
+            }
+          }
+        }
+        return found;
+      }
+    }
     for (const el of elementsById.values()) {
       if (el.x > maxX || el.x + el.width < minX || el.y > maxY || el.y + el.height < minY) continue;
       if (el.id === fromEl.id || el.id === toEl.id) continue;
@@ -257,6 +341,12 @@ function routeByElbow(fromEl: JevElement, toEl: JevElement, swap: boolean, near:
 
 /** True when another arrow joins the same two nodes in the opposite direction. */
 function hasWayBack(arrow: JevElement, elementsById: Map<string, JevElement>): boolean {
+  if (!arrow.fromId || !arrow.toId) return false;
+  const routingIdx = getRoutingIndex(elementsById);
+  if (routingIdx) {
+    const hit = routingIdx.directedPairs.get(`${arrow.toId}\0${arrow.fromId}`);
+    return hit !== undefined && (hit === "" || hit !== arrow.id);
+  }
   for (const el of elementsById.values()) {
     if (el.kind === "arrow" && el.fromId === arrow.toId && el.toId === arrow.fromId && el.id !== arrow.id) return true;
   }

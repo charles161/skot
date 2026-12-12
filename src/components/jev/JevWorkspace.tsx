@@ -42,11 +42,21 @@ import type { EditField } from "@/lib/jev/inline-edit";
 import { isShapeTool, shapeFromTool } from "@/lib/jev/shape-tools";
 import { altLetter, type DockTool, isTypedLetter, toolForShortcut, toolShortcutLabel } from "@/lib/jev/shortcuts";
 import {
+  ZOOM_MIN,
   ZOOM_STEP_IN,
   ZOOM_STEP_OUT,
   zoomAroundPoint,
   zoomKeyAction,
 } from "@/lib/jev/viewport-zoom";
+import {
+  computeBoardDelta,
+  isEmptyDelta,
+  mergeDelta,
+} from "@/lib/jev/delta-codec";
+import { SkotIndexedDBStore } from "@/lib/jev/idb-store";
+import type { LayoutMode } from "@/lib/jev/layout-engine";
+import { generateStressArchitectureBoard } from "@/lib/jev/stress-generator";
+import { WorkerLayoutEngine } from "@/lib/jev/worker-layout";
 import { parsePromptToElements } from "@/lib/jev/diagram-parser";
 import {
   buildFeedbackPreferenceSummary,
@@ -582,6 +592,11 @@ export function JevWorkspace({ packChips = true, collabEnabled = true }: JevWork
   const broadcastThrottlerRef =
     useRef<BroadcastThrottler<BroadcastSyncPayload> | null>(null);
   const remoteGuardRef = useRef<RemoteChangeGuard | null>(null);
+  const largeBoardModeRef = useRef<boolean>(false);
+  const workerLayoutRef = useRef<WorkerLayoutEngine | null>(null);
+  const idbStoreRef = useRef<SkotIndexedDBStore | null>(null);
+  const lastIdbSyncStateRef = useRef<BoardSyncState | null>(null);
+  const lastBroadcastSyncStateRef = useRef<BoardSyncState | null>(null);
   const [recoveryToast, setRecoveryToast] = useState<RecoveryToastState | null>(
     null
   );
@@ -747,6 +762,7 @@ export function JevWorkspace({ packChips = true, collabEnabled = true }: JevWork
           screenWidth: window.innerWidth,
           screenHeight: window.innerHeight,
           margins,
+          ...(list.length > 100 ? { minZoom: ZOOM_MIN } : {}),
         })
       );
     },
@@ -1033,6 +1049,10 @@ export function JevWorkspace({ packChips = true, collabEnabled = true }: JevWork
     boardPage.leave
   );
 
+  const [initialSearchQuery] = useState(() =>
+    typeof window !== "undefined" ? window.location.search : ""
+  );
+
   // Initialize room, load saved state if present, and start WebRTC P2P session
   useEffect(() => {
     if (importPending) return;
@@ -1043,6 +1063,15 @@ export function JevWorkspace({ packChips = true, collabEnabled = true }: JevWork
     }
     const rid = creds.roomId;
     const rsecret = creds.roomSecret;
+    const initialSearch = new URLSearchParams(initialSearchQuery);
+    const benchParamRaw = initialSearch.get("bench");
+    const benchNodeCount = benchParamRaw ? Number.parseInt(benchParamRaw, 10) : 0;
+    const isBenchLoad = Number.isFinite(benchNodeCount) && benchNodeCount >= 10 && benchNodeCount <= 25_000;
+    const benchSeedRaw = initialSearch.get("seed");
+    const benchSeed = benchSeedRaw ? Number.parseInt(benchSeedRaw, 10) : undefined;
+    if (!idbStoreRef.current) {
+      idbStoreRef.current = new SkotIndexedDBStore();
+    }
 
     // With collaboration off the only listeners are tabs of earlier builds, which refuse what says it is a day old.
     const stalenessForPeers = (
@@ -1083,41 +1112,79 @@ export function JevWorkspace({ packChips = true, collabEnabled = true }: JevWork
     let restored = false;
     let unreadable: string | null = null;
     let loadedRaw: string | null = null;
-    try {
-      loadedRaw = window.localStorage.getItem(boardStorageKey(rid));
-      const saved = readSavedBoard(loadedRaw);
-      if (saved.kind === "unreadable") unreadable = saved.raw;
-      if (saved.kind === "board") {
-        const parsed = saved.snapshot;
-        if (parsed.elements.length > 0 || parsed.hasLocalEdits) {
-          initialEls = parsed.elements;
-          if (parsed.boardTitle !== undefined) {
-            initialTitle = parsed.boardTitle;
+    if (isBenchLoad) {
+      const generated = generateStressArchitectureBoard(benchNodeCount, {
+        ...(Number.isFinite(benchSeed) ? { seed: benchSeed } : {}),
+      });
+      largeBoardModeRef.current = true;
+      aiQuietRef.current = true;
+      initialEls = generated.elements;
+      initialTitle = generated.boardTitle;
+      hasLocalEditsRef.current = true;
+      canPersistRef.current = true;
+      elementsRef.current = initialEls;
+      boardTitleRef.current = initialTitle;
+      getHistory().replaceWithoutHistory(initialEls);
+      const benchSyncState: BoardSyncState = {
+        elements: initialEls,
+        boardTitle: initialTitle,
+        titleRev: 1,
+        tombstones: {},
+        tombstoneHorizonRev: 0,
+        boardEpoch: boardEpochRef.current,
+        boardEpochCreatedAt: initNow,
+        baseTimestamp: initNow,
+        hasLocalEdits: true,
+      };
+      lastIdbSyncStateRef.current = benchSyncState;
+      lastBroadcastSyncStateRef.current = benchSyncState;
+      restored = true;
+      void idbStoreRef.current?.saveCompactedSnapshot(rid, {
+        elements: initialEls,
+        boardTitle: initialTitle,
+        titleRev: 1,
+        boardEpoch: boardEpochRef.current,
+        boardEpochCreatedAt: initNow,
+        baseTimestamp: initNow,
+        hasLocalEdits: true,
+      });
+    } else {
+      try {
+        loadedRaw = window.localStorage.getItem(boardStorageKey(rid));
+        const saved = readSavedBoard(loadedRaw);
+        if (saved.kind === "unreadable") unreadable = saved.raw;
+        if (saved.kind === "board") {
+          const parsed = saved.snapshot;
+          if (parsed.elements.length > 0 || parsed.hasLocalEdits) {
+            initialEls = parsed.elements;
+            if (parsed.boardTitle !== undefined) {
+              initialTitle = parsed.boardTitle;
+            }
+            tombstonesRef.current = parsed.tombstones ?? {};
+            tombstoneHorizonRevRef.current = parsed.tombstoneHorizonRev ?? 0;
+            tombstoneHorizonAtRef.current = parsed.tombstoneHorizonAt ?? 0;
+            if (parsed.boardEpoch) {
+              boardEpochRef.current = parsed.boardEpoch;
+            }
+            if (parsed.boardEpochCreatedAt !== undefined) {
+              boardEpochCreatedAtRef.current = parsed.boardEpochCreatedAt;
+            }
+            if (parsed.baseTimestamp !== undefined) {
+              baseTimestampRef.current = parsed.baseTimestamp;
+            }
+            titleRevRef.current = parsed.titleRev ?? 0;
+            titleUpdatedByRef.current = parsed.titleUpdatedBy ?? "";
+            hasLocalEditsRef.current = parsed.hasLocalEdits ?? true;
+            canPersistRef.current = true;
+            elementsRef.current = initialEls;
+            boardTitleRef.current = initialTitle;
+            getHistory().replaceWithoutHistory(initialEls);
+            restored = true;
           }
-          tombstonesRef.current = parsed.tombstones ?? {};
-          tombstoneHorizonRevRef.current = parsed.tombstoneHorizonRev ?? 0;
-          tombstoneHorizonAtRef.current = parsed.tombstoneHorizonAt ?? 0;
-          if (parsed.boardEpoch) {
-            boardEpochRef.current = parsed.boardEpoch;
-          }
-          if (parsed.boardEpochCreatedAt !== undefined) {
-            boardEpochCreatedAtRef.current = parsed.boardEpochCreatedAt;
-          }
-          if (parsed.baseTimestamp !== undefined) {
-            baseTimestampRef.current = parsed.baseTimestamp;
-          }
-          titleRevRef.current = parsed.titleRev ?? 0;
-          titleUpdatedByRef.current = parsed.titleUpdatedBy ?? "";
-          hasLocalEditsRef.current = parsed.hasLocalEdits ?? true;
-          canPersistRef.current = true;
-          elementsRef.current = initialEls;
-          boardTitleRef.current = initialTitle;
-          getHistory().replaceWithoutHistory(initialEls);
-          restored = true;
         }
+      } catch {
+        // ignore storage errors
       }
-    } catch {
-      // ignore storage errors
     }
 
     if (unreadable !== null) {
@@ -1190,7 +1257,7 @@ export function JevWorkspace({ packChips = true, collabEnabled = true }: JevWork
     } catch {
       // storage unavailable: no practice to restore
     }
-    aiQuietRef.current = restoredPractice !== null;
+    aiQuietRef.current = isBenchLoad || restoredPractice !== null;
 
     const initTimer = window.setTimeout(() => {
       setRoomId(rid);
@@ -1226,6 +1293,44 @@ export function JevWorkspace({ packChips = true, collabEnabled = true }: JevWork
       myName,
       {
         onPeersChange: (list) => setRemotePeers(list),
+        onRemoteDelta: (delta, meta) => {
+          if (!collabEnabledRef.current) return;
+          const now = Date.now();
+          const localSync: BoardSyncState = {
+            elements: elementsRef.current,
+            boardTitle: boardTitleRef.current,
+            titleRev: titleRevRef.current,
+            titleUpdatedBy: titleUpdatedByRef.current || collab.peerId,
+            tombstones: tombstonesRef.current,
+            tombstoneHorizonRev: tombstoneHorizonRevRef.current,
+            tombstoneHorizonAt: tombstoneHorizonAtRef.current,
+            boardEpoch: boardEpochRef.current,
+            boardEpochCreatedAt: boardEpochCreatedAtRef.current,
+            baseTimestamp: baseTimestampRef.current,
+            hasLocalEdits: hasLocalEditsRef.current,
+          };
+          const merged = mergeDelta(localSync, delta, {
+            verifiedSenderPeerId: meta.verifiedSenderPeerId,
+            now,
+          });
+          if (!merged.changed) return;
+          // Preserve >50% bulk-deletion vandalism quarantine on binary CRDT deltas too
+          if (merged.removalRatio > 0.5 && localSync.elements.length >= 4) return;
+          elementsRef.current = merged.state.elements;
+          boardTitleRef.current = merged.state.boardTitle;
+          titleRevRef.current = merged.state.titleRev ?? 0;
+          titleUpdatedByRef.current = merged.state.titleUpdatedBy ?? "";
+          tombstonesRef.current = merged.state.tombstones;
+          tombstoneHorizonRevRef.current = merged.state.tombstoneHorizonRev ?? 0;
+          tombstoneHorizonAtRef.current = merged.state.tombstoneHorizonAt ?? 0;
+          hasLocalEditsRef.current = merged.state.hasLocalEdits;
+          canPersistRef.current = true;
+          const history = getHistory();
+          history.applyRemote(merged.state.elements, { clearHistory: false });
+          remoteSyncGenerationRef.current = history.remoteSyncGeneration;
+          setElements(merged.state.elements);
+          setBoardTitle(merged.state.boardTitle);
+        },
         onRemoteState: (remoteEls, remoteTitle, meta) => {
           // Collaboration off: every peer is this person's own tab, followed through storage. The peer rules refuse
           // and pause changes they distrust, and a refused tab would go on to save over the work.
@@ -1390,7 +1495,7 @@ export function JevWorkspace({ packChips = true, collabEnabled = true }: JevWork
       },
       {
         isRoomCreator: creds.createdNew || restored,
-        signaling: collabEnabledRef.current,
+        signaling: collabEnabledRef.current && !isBenchLoad,
       }
     );
     // Started even with collaboration off: a tab left open across a deploy hears this tab no other way.
@@ -1398,6 +1503,7 @@ export function JevWorkspace({ packChips = true, collabEnabled = true }: JevWork
     collabRef.current = collab;
 
     const periodicSnapshotTimer = window.setInterval(() => {
+      if (largeBoardModeRef.current || elementsRef.current.length > MAX_BOARD_ELEMENTS) return;
       const now = Date.now();
       const currentState: BoardSyncState = {
         elements: elementsRef.current,
@@ -1436,11 +1542,41 @@ export function JevWorkspace({ packChips = true, collabEnabled = true }: JevWork
       collab.destroy();
       collabRef.current = null;
     };
-  }, [importPending, boardPage, fitToView, rankWithTypeSafeJev, getHistory, restorePractice, showBoardNotice]);
+  }, [importPending, boardPage, fitToView, rankWithTypeSafeJev, getHistory, restorePractice, showBoardNotice]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Persist to localStorage quietly (only once local edits exist or host state was synced/created)
+  // Persist quietly: standard boards use localStorage BoardSaver; large spatial boards use async IndexedDB delta compaction
   useEffect(() => {
     if (!roomId || !canPersistRef.current) return;
+    if (largeBoardModeRef.current || elements.length > MAX_BOARD_ELEMENTS) {
+      const timer = window.setTimeout(() => {
+        const store = idbStoreRef.current;
+        if (!store) return;
+        const nextSync: BoardSyncState = {
+          elements: elementsRef.current,
+          boardTitle: boardTitleRef.current,
+          titleRev: titleRevRef.current,
+          titleUpdatedBy: titleUpdatedByRef.current || undefined,
+          tombstones: tombstonesRef.current,
+          tombstoneHorizonRev: tombstoneHorizonRevRef.current,
+          tombstoneHorizonAt: tombstoneHorizonAtRef.current,
+          boardEpoch: boardEpochRef.current,
+          boardEpochCreatedAt: boardEpochCreatedAtRef.current,
+          baseTimestamp: baseTimestampRef.current,
+          hasLocalEdits: hasLocalEditsRef.current,
+        };
+        const prevSync = lastIdbSyncStateRef.current;
+        if (!prevSync) {
+          lastIdbSyncStateRef.current = nextSync;
+          void store.saveCompactedSnapshot(roomId, nextSync);
+          return;
+        }
+        const delta = computeBoardDelta(prevSync, nextSync, collabRef.current?.peerId ?? "local");
+        if (isEmptyDelta(delta)) return;
+        lastIdbSyncStateRef.current = nextSync;
+        void store.appendDelta(roomId, delta, nextSync);
+      }, 120);
+      return () => window.clearTimeout(timer);
+    }
     const timer = window.setTimeout(() => {
       const outcome = boardPage.save();
       if (outcome !== "saved" && outcome !== "unchanged") showBoardNotice({ tone: "error", text: NOT_SAVED[outcome] });
@@ -1586,7 +1722,7 @@ export function JevWorkspace({ packChips = true, collabEnabled = true }: JevWork
       const shouldBroadcast = opts?.broadcast ?? true;
       const prev = elementsRef.current;
       const rawNext = updater(prev);
-      if (exceedsBoardLimit(prev.length, rawNext.length)) {
+      if (!largeBoardModeRef.current && exceedsBoardLimit(prev.length, rawNext.length)) {
         showBoardNotice(BOARD_FULL);
         return prev;
       }
@@ -1632,6 +1768,30 @@ export function JevWorkspace({ packChips = true, collabEnabled = true }: JevWork
       });
 
       if (shouldBroadcast) {
+        if (largeBoardModeRef.current || stamped.elements.length > MAX_BOARD_ELEMENTS) {
+          const nextSync: BoardSyncState = {
+            elements: stamped.elements,
+            boardTitle: boardTitleRef.current,
+            titleRev: titleRevRef.current,
+            titleUpdatedBy: titleUpdatedByRef.current || peerId,
+            tombstones: stamped.tombstones,
+            tombstoneHorizonRev: stamped.tombstoneHorizonRev,
+            tombstoneHorizonAt: stamped.tombstoneHorizonAt,
+            boardEpoch: boardEpochRef.current,
+            boardEpochCreatedAt: boardEpochCreatedAtRef.current,
+            baseTimestamp: baseTimestampRef.current,
+            hasLocalEdits: true,
+          };
+          const prevSync = lastBroadcastSyncStateRef.current;
+          if (prevSync) {
+            const delta = computeBoardDelta(prevSync, nextSync, peerId);
+            if (!isEmptyDelta(delta)) {
+              collabRef.current?.broadcastDelta(delta);
+            }
+          }
+          lastBroadcastSyncStateRef.current = nextSync;
+          return stamped.elements;
+        }
         const payload: BroadcastSyncPayload = {
           elements: stamped.elements,
           boardTitle: boardTitleRef.current,
@@ -1854,9 +2014,6 @@ export function JevWorkspace({ packChips = true, collabEnabled = true }: JevWork
 
   const handleElementMoved = useCallback(
     (moved: JevElement, dragStart: ElementBox) => {
-      const latest = elementsRef.current.map((e) =>
-        e.id === moved.id ? moved : e
-      );
       pushEditDelta({
         op: "move",
         elementIds: [moved.id],
@@ -1866,6 +2023,10 @@ export function JevWorkspace({ packChips = true, collabEnabled = true }: JevWork
         summary: `Moved ${moved.label || moved.kind}`,
       });
       selectionTriggerRef.current?.consume();
+      if (largeBoardModeRef.current || elementsRef.current.length > MAX_BOARD_ELEMENTS) return;
+      const latest = elementsRef.current.map((e) =>
+        e.id === moved.id ? moved : e
+      );
       const detected = detectMoveIntent(moved, dragStart, latest);
       refreshPredictions(detected, latest);
     },
@@ -2356,10 +2517,32 @@ export function JevWorkspace({ packChips = true, collabEnabled = true }: JevWork
   }, [forkSession, announceStatus]);
 
   // --- NOTATION MORPH: Reversible In-Place Semantic Morphing ---
-  const selectionMorphState = useMemo(
-    () => detectSelectionMorphState(selectedIds, elements),
-    [selectedIds, elements]
-  );
+  const selectionMorphState = useMemo(() => {
+    if (selectedIds.length === 0) {
+      return {
+        notation: "sketch" as const,
+        groupId: null,
+        groupElements: [] as JevElement[],
+        groupRecord: null,
+      };
+    }
+    if (elements.length > MAX_BOARD_ELEMENTS) {
+      const picked: JevElement[] = [];
+      const set = new Set(selectedIds);
+      for (let i = 0; i < elements.length && picked.length < set.size; i++) {
+        if (set.has(elements[i].id)) picked.push(elements[i]);
+      }
+      if (!picked.some((e) => e.morphMeta?.groupId)) {
+        return {
+          notation: "sketch" as const,
+          groupId: null,
+          groupElements: [] as JevElement[],
+          groupRecord: null,
+        };
+      }
+    }
+    return detectSelectionMorphState(selectedIds, elements);
+  }, [selectedIds, elements]);
 
   const handleMorphNotation = useCallback(
     async (
@@ -3486,7 +3669,11 @@ export function JevWorkspace({ packChips = true, collabEnabled = true }: JevWork
   const multiSelectBarPos = useMemo(() => {
     if (selectedIds.length < 2) return null;
     const set = new Set(selectedIds);
-    const groupBounds = computeBounds(elements.filter((e) => set.has(e.id)));
+    const picked: JevElement[] = [];
+    for (let i = 0; i < elements.length && picked.length < set.size; i++) {
+      if (set.has(elements[i].id)) picked.push(elements[i]);
+    }
+    const groupBounds = computeBounds(picked);
     if (!groupBounds) return null;
     const centerScreenX =
       viewport.x + (groupBounds.x + groupBounds.width / 2) * viewport.zoom;
@@ -3503,6 +3690,152 @@ export function JevWorkspace({ packChips = true, collabEnabled = true }: JevWork
     );
     return { x, y };
   }, [selectedIds, elements, viewport, screenSize]);
+
+  // Attach Web Worker layout & delta-compacted IndexedDB hooks onto window.__skotDebug and clean up Worker on unmount
+  useEffect(() => {
+    if (!workerLayoutRef.current) {
+      workerLayoutRef.current = new WorkerLayoutEngine();
+    }
+    if (!idbStoreRef.current) {
+      idbStoreRef.current = new SkotIndexedDBStore();
+    }
+
+    const runWorkerLayout = async (mode: LayoutMode = "layered-dag", subsetNodeCount?: number) => {
+      const engine = workerLayoutRef.current ?? new WorkerLayoutEngine();
+      workerLayoutRef.current = engine;
+      const current = elementsRef.current;
+      let inputEls = current;
+      if (subsetNodeCount && subsetNodeCount > 0) {
+        const pickedShapes = new Set<string>();
+        const subset: JevElement[] = [];
+        for (let i = 0; i < current.length; i++) {
+          const el = current[i];
+          if (el.kind !== "arrow" && el.kind !== "freedraw" && el.kind !== "frame" && el.kind !== "zone" && el.kind !== "fragment") {
+            if (pickedShapes.size >= subsetNodeCount) continue;
+            pickedShapes.add(el.id);
+            subset.push(el);
+          }
+        }
+        for (let i = 0; i < current.length; i++) {
+          const el = current[i];
+          if (el.kind === "arrow" && el.fromId && el.toId && pickedShapes.has(el.fromId) && pickedShapes.has(el.toId)) {
+            subset.push(el);
+          }
+        }
+        inputEls = subset;
+      }
+
+      const res = await engine.layout(inputEls, mode);
+      if (!res.cancelled && !subsetNodeCount) {
+        updateElements(() => res.elements, { recordUndo: true, flushBroadcast: true });
+      }
+      const { elements: _laidOut, ...summary } = res;
+      void _laidOut;
+      return summary;
+    };
+
+    const idbBench = {
+      saveDelta: async () => {
+        const store = idbStoreRef.current ?? new SkotIndexedDBStore();
+        idbStoreRef.current = store;
+        const rid = roomId || "bench_room";
+        const current = elementsRef.current;
+        const now = Date.now();
+        const prevSync: BoardSyncState = lastIdbSyncStateRef.current ?? {
+          elements: current,
+          boardTitle: boardTitleRef.current,
+          titleRev: titleRevRef.current,
+          tombstones: tombstonesRef.current,
+          boardEpoch: boardEpochRef.current,
+          hasLocalEdits: true,
+        };
+        const targetIdx = current.findIndex((e) => e.kind === "node");
+        const nextEls = current.slice();
+        if (targetIdx >= 0) {
+          const t = nextEls[targetIdx];
+          nextEls[targetIdx] = {
+            ...t,
+            x: t.x + 12,
+            y: t.y + 8,
+            rev: (t.rev ?? 1) + 1,
+            updatedAt: now,
+            updatedBy: collabRef.current?.peerId ?? "local",
+          };
+        }
+        const nextSync: BoardSyncState = { ...prevSync, elements: nextEls };
+        const delta = computeBoardDelta(prevSync, nextSync, collabRef.current?.peerId ?? "local");
+        lastIdbSyncStateRef.current = nextSync;
+        const res = await store.appendDelta(rid, delta, nextSync);
+        return { deltaBytes: res.deltaBytes, durationMs: res.durationMs, compacted: res.compacted };
+      },
+      compact: async () => {
+        const store = idbStoreRef.current ?? new SkotIndexedDBStore();
+        idbStoreRef.current = store;
+        const rid = roomId || "bench_room";
+        return store.compact(rid, {
+          elements: elementsRef.current,
+          boardTitle: boardTitleRef.current,
+          titleRev: titleRevRef.current,
+          tombstones: tombstonesRef.current,
+          boardEpoch: boardEpochRef.current,
+          hasLocalEdits: true,
+        });
+      },
+      reloadFromIdb: async () => {
+        const store = idbStoreRef.current ?? new SkotIndexedDBStore();
+        idbStoreRef.current = store;
+        const rid = roomId || "bench_room";
+        const loaded = await store.loadBoard(rid);
+        const { snapshot, ...rest } = loaded;
+        return { ...rest, restoredElements: snapshot?.elements.length ?? 0 };
+      },
+      getStats: async () => {
+        const store = idbStoreRef.current ?? new SkotIndexedDBStore();
+        idbStoreRef.current = store;
+        return store.getStats(roomId || "bench_room");
+      },
+      measureSyncJsonBaseline: () => {
+        const payload = {
+          elements: elementsRef.current,
+          boardTitle: boardTitleRef.current,
+          tombstones: tombstonesRef.current,
+          boardEpoch: boardEpochRef.current,
+          hasLocalEdits: true,
+        };
+        const t0 = performance.now();
+        const json = JSON.stringify(payload);
+        const stringifyMs = performance.now() - t0;
+        const t1 = performance.now();
+        JSON.parse(json);
+        const parseMs = performance.now() - t1;
+        return { jsonBytes: new TextEncoder().encode(json).byteLength, stringifyMs, parseMs };
+      },
+    };
+
+    if (typeof window !== "undefined") {
+      if (window.__skotDebug) {
+        window.__skotDebug.runWorkerLayout = runWorkerLayout;
+        window.__skotDebug.idbBench = idbBench;
+      } else {
+        // Attach once JevCanvas initializes __skotDebug
+        const timer = window.setTimeout(() => {
+          if (window.__skotDebug) {
+            window.__skotDebug.runWorkerLayout = runWorkerLayout;
+            window.__skotDebug.idbBench = idbBench;
+          }
+        }, 0);
+        return () => window.clearTimeout(timer);
+      }
+    }
+    return undefined;
+  }, [roomId, updateElements]);
+
+  useEffect(() => {
+    return () => {
+      workerLayoutRef.current?.terminate();
+      workerLayoutRef.current = null;
+    };
+  }, []);
 
   const activeForkGhost = useMemo<PredictedAction | null>(() => {
     if (!forkSession) return null;

@@ -1,6 +1,6 @@
 import type { Point, Viewport } from "./types";
 
-export const ZOOM_MIN = 0.1;
+export const ZOOM_MIN = 0.04;
 export const ZOOM_MAX = 8.0;
 export const ZOOM_STEP_IN = 1.14;
 export const ZOOM_STEP_OUT = 1 / ZOOM_STEP_IN;

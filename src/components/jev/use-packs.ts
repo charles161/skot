@@ -15,6 +15,7 @@ import {
 import { inferPackChips, packChipAction, tableEntityPatch, type PackChip } from "@/lib/jev/pack-inference";
 import type { BoardEditDelta } from "@/lib/jev/semantic-graph";
 import { shapeFromTool } from "@/lib/jev/shape-tools";
+import { MAX_BOARD_ELEMENTS } from "@/lib/jev/sync-validation";
 import type { JevElement, MorphNotation, Point, Viewport } from "@/lib/jev/types";
 
 interface UsePacksDeps {
@@ -137,7 +138,10 @@ export function usePacks(deps: UsePacksDeps) {
   );
 
   const chips = useMemo(
-    () => (chipsEnabled ? inferPackChips(elements, { dismissed: settledChips }) : []),
+    () =>
+      chipsEnabled && elements.length <= MAX_BOARD_ELEMENTS
+        ? inferPackChips(elements, { dismissed: settledChips })
+        : [],
     [chipsEnabled, elements, settledChips]
   );
 

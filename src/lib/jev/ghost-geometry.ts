@@ -4,6 +4,7 @@
  */
 import { resolveArrowEndpoints, type Rect } from "./geometry";
 import { isContainerKind, isShapeKind } from "./notation-kinds";
+import { SpatialIndex, type SpatialEntry } from "./spatial-index";
 import type { JevElement, Point } from "./types";
 
 const SAMPLES = 24;
@@ -58,18 +59,67 @@ const isSketch = (el: JevElement) => !el.morphMeta || el.morphMeta.notation === 
  * stays at the middle. Sequence, ER and state diagrams keep their own label places.
  */
 export function layoutArrowLabels(elements: Iterable<JevElement>, byId: Map<string, JevElement>): Map<string, Point> {
-  const all = [...elements];
-  const nodes: Rect[] = all.filter((e) => isShapeKind(e.kind) && !isContainerKind(e.kind) && isSketch(e));
-  const arrows = all
-    .filter((e) => e.kind === "arrow" && e.label?.trim())
-    .sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  const placed: Rect[] = [];
+  const all = Array.isArray(elements) ? elements : [...elements];
+  const arrows: JevElement[] = [];
+  const nodeEntries: SpatialEntry<Rect>[] = [];
+  for (let i = 0; i < all.length; i++) {
+    const e = all[i];
+    if (e.kind === "arrow") {
+      if (e.label?.trim()) arrows.push(e);
+    } else if (isShapeKind(e.kind) && !isContainerKind(e.kind) && isSketch(e)) {
+      nodeEntries.push({
+        id: e.id,
+        item: e,
+        order: i,
+        minX: e.x,
+        minY: e.y,
+        maxX: e.x + e.width,
+        maxY: e.y + e.height,
+      });
+    }
+  }
   const spots = new Map<string, Point>();
+  if (arrows.length === 0) return spots;
+
+  arrows.sort((a, b) => a.createdAt - b.createdAt || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+
+  const useSpatial = nodeEntries.length + arrows.length > 64;
+  const nodeTree = useSpatial ? new SpatialIndex<Rect>(9).load(nodeEntries) : null;
+  const placedTree = useSpatial ? new SpatialIndex<Rect>(9) : null;
+  const nodes: Rect[] = useSpatial ? [] : nodeEntries.map((n) => n.item);
+  const placed: Rect[] = [];
+
   const at = (g: { start: Point; control: Point; end: Point }, t: number): Point => ({
     x: (1 - t) * (1 - t) * g.start.x + 2 * (1 - t) * t * g.control.x + t * t * g.end.x,
     y: (1 - t) * (1 - t) * g.start.y + 2 * (1 - t) * t * g.control.y + t * t * g.end.y,
   });
-  for (const arrow of arrows) {
+
+  const hitsAny = (rect: Rect): boolean => {
+    if (nodeTree && placedTree) {
+      const q = {
+        minX: rect.x - LABEL_GAP,
+        minY: rect.y - LABEL_GAP,
+        maxX: rect.x + rect.width + LABEL_GAP,
+        maxY: rect.y + rect.height + LABEL_GAP,
+      };
+      const nHits = nodeTree.searchUnordered(q);
+      for (let i = 0; i < nHits.length; i++) {
+        if (rectsIntersect(rect, nHits[i].item, LABEL_GAP)) return true;
+      }
+      const pHits = placedTree.searchUnordered(q);
+      for (let i = 0; i < pHits.length; i++) {
+        if (rectsIntersect(rect, pHits[i].item, LABEL_GAP)) return true;
+      }
+      return false;
+    }
+    return (
+      nodes.some((n) => rectsIntersect(rect, n, LABEL_GAP)) ||
+      placed.some((r) => rectsIntersect(rect, r, LABEL_GAP))
+    );
+  };
+
+  for (let i = 0; i < arrows.length; i++) {
+    const arrow = arrows[i];
     const geom = resolveArrowEndpoints(arrow, byId);
     const text = arrow.label.trim();
     const middle = at(geom, 0.5);
@@ -80,12 +130,25 @@ export function layoutArrowLabels(elements: Iterable<JevElement>, byId: Map<stri
       for (const t of LABEL_SLIDE) {
         const candidate = at(geom, t);
         const rect = drawnLabelRect(text, candidate);
-        if (nodes.some((n) => rectsIntersect(rect, n, LABEL_GAP)) || placed.some((r) => rectsIntersect(rect, r, LABEL_GAP))) continue;
+        if (hitsAny(rect)) continue;
         spot = candidate;
         break;
       }
     }
-    placed.push(drawnLabelRect(text, spot));
+    const placedRect = drawnLabelRect(text, spot);
+    if (placedTree) {
+      placedTree.insert({
+        id: arrow.id,
+        item: placedRect,
+        order: i,
+        minX: placedRect.x,
+        minY: placedRect.y,
+        maxX: placedRect.x + placedRect.width,
+        maxY: placedRect.y + placedRect.height,
+      });
+    } else {
+      placed.push(placedRect);
+    }
     spots.set(arrow.id, spot);
   }
   return spots;

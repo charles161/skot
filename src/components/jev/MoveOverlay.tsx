@@ -73,10 +73,16 @@ interface MoveOverlayProps {
   onTracePath: (path: TracePath) => void;
 }
 
+const EMPTY_BY_ID = new Map<string, JevElement>();
+
 /** Move feedback drawn over the board, never into it: the traced request path and pins on shapes. Esc clears it. */
 export function MoveOverlay({ elements, viewport, theme, trace, highlights, onStop, onTracePath }: MoveOverlayProps) {
   const reduced = usePrefersReducedMotion();
-  const byId = useMemo(() => new Map(elements.map((e) => [e.id, e])), [elements]);
+  const hasOverlay = Boolean(trace) || highlights.length > 0;
+  const byId = useMemo(
+    () => (hasOverlay ? new Map(elements.map((e) => [e.id, e])) : EMPTY_BY_ID),
+    [hasOverlay, elements]
+  );
   const segments = useMemo<Segment[]>(() => {
     if (!trace) return [];
     return trace.steps.flatMap((step) => {

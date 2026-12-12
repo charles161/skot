@@ -5,6 +5,7 @@ import {
   PeerAuthorityCandidate,
 } from "./board-sync";
 import { PEER_COLORS } from "./colors";
+import { decodeDelta, encodeDelta, type BoardDelta } from "./delta-codec";
 import {
   CREATOR_TOKEN_PATTERN,
   getCreatorTokenStorageKey,
@@ -61,6 +62,14 @@ export interface CollabCallbacks {
     elements: JevElement[],
     boardTitle: string,
     meta?: RemoteStateMeta
+  ) => void;
+  onRemoteDelta?: (
+    delta: BoardDelta,
+    meta: {
+      verifiedSenderPeerId?: string;
+      senderName?: string;
+      authoritativePeerId?: string | null;
+    }
   ) => void;
   onGetLocalState: () => LocalBoardState;
   onStatusChange: (status: {
@@ -465,6 +474,23 @@ export class JevP2PCollab {
       try {
         this.bc = new BroadcastChannel(`jev-room-${this.roomId}`);
         this.bc.onmessage = (ev) => {
+          const raw = ev.data as { kind?: unknown; peerId?: unknown; payload?: unknown } | null;
+          if (
+            raw &&
+            typeof raw === "object" &&
+            raw.kind === "binary_delta" &&
+            raw.peerId !== this.peerId &&
+            (raw.payload instanceof Uint8Array || raw.payload instanceof ArrayBuffer)
+          ) {
+            const delta = decodeDelta(raw.payload);
+            if (delta && delta.senderPeerId !== this.peerId) {
+              this.callbacks.onRemoteDelta?.(delta, {
+                senderName: this.resolvePeerName(delta.senderPeerId),
+                authoritativePeerId: this.getAuthoritativePeerId(),
+              });
+            }
+            return;
+          }
           const msg = parseWireMessage(ev.data);
           if (!msg || msg.peerId === this.peerId) return;
           this.handleWireMessage(msg, "broadcast");
@@ -678,6 +704,35 @@ export class JevP2PCollab {
       ...(meta?.fullResync ? { fullResync: true } : {}),
     };
     this.sendToAll(msg);
+  }
+
+  /**
+   * Broadcasts a compact binary CRDT delta frame (`SKD1`) over WebRTC DataChannels & BroadcastChannel,
+   * avoiding full-board JSON serialization on large spatial boards.
+   */
+  broadcastDelta(delta: BoardDelta): number {
+    const bytes = encodeDelta(delta);
+    try {
+      this.bc?.postMessage({
+        kind: "binary_delta",
+        peerId: this.peerId,
+        payload: bytes,
+      });
+    } catch {
+      // ignore closed channel
+    }
+    const copyBuffer = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(copyBuffer).set(bytes);
+    for (const ch of this.channels.values()) {
+      if (ch.readyState === "open") {
+        try {
+          ch.send(copyBuffer);
+        } catch {
+          // ignore transient send errors
+        }
+      }
+    }
+    return bytes.byteLength;
   }
 
   requestFullResync(targetPeerId?: string) {
@@ -1324,6 +1379,11 @@ export class JevP2PCollab {
   }
 
   private attachDataChannel(remoteId: string, ch: RTCDataChannel) {
+    try {
+      ch.binaryType = "arraybuffer";
+    } catch {
+      // ignore mock channels without writable binaryType
+    }
     this.channels.set(remoteId, ch);
 
     ch.onopen = () => {
@@ -1354,6 +1414,16 @@ export class JevP2PCollab {
     };
 
     ch.onmessage = (ev) => {
+      if (ev.data instanceof ArrayBuffer || ev.data instanceof Uint8Array) {
+        const delta = decodeDelta(ev.data);
+        if (!delta || remoteId === this.peerId) return;
+        this.callbacks.onRemoteDelta?.(delta, {
+          verifiedSenderPeerId: remoteId,
+          senderName: this.resolvePeerName(remoteId),
+          authoritativePeerId: this.getAuthoritativePeerId(),
+        });
+        return;
+      }
       const msg = parseRawDataChannelMessage(ev.data);
       if (!msg) return;
       // Bind every WebRTC DataChannel message strictly to the RTCPeerConnection's verified remoteId

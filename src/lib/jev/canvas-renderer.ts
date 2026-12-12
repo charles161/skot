@@ -12,6 +12,13 @@ import {
 } from "./geometry";
 import { isContainerKind, resolveRenderStyle } from "./notation-kinds";
 import {
+  LOD_MACRO_ZOOM_THRESHOLD,
+  MACRO_TILE_CACHE_ELEMENT_THRESHOLD,
+  renderMacroLodScene,
+  resolveLodMode,
+  type SemanticLodMode,
+} from "./lod-renderer";
+import {
   computeArrowHeadPath,
   generateArrowPath,
   generateShapePaths,
@@ -25,6 +32,7 @@ import {
   type LabelBox,
   type ShapeGlyphs,
 } from "./shape-layout";
+import type { BoardSpatialIndex, SpatialBBox } from "./spatial-index";
 import type {
   BoardTheme,
   ElementBox,
@@ -352,20 +360,68 @@ interface CachedElementBitmap {
   cacheKey: string;
 }
 
+const MAX_CACHED_ELEMENT_BITMAPS = 512;
+const MAX_MACRO_TILE_DIM = 2048;
+
+interface MacroTileCacheEntry {
+  canvas: HTMLCanvasElement;
+  worldLeft: number;
+  worldTop: number;
+  worldWidth: number;
+  worldHeight: number;
+  zoom: number;
+  dpr: number;
+  sceneKey: string;
+}
+
 export class ElementBitmapCache {
-  private map = new WeakMap<JevElement, CachedElementBitmap>();
+  private map = new Map<JevElement, CachedElementBitmap>();
   private generation = 0;
   dragBackdropCanvas: HTMLCanvasElement | null = null;
   dragBackdropKey = "";
+  macroTile: MacroTileCacheEntry | null = null;
 
   /** Invalidate all cached bitmaps (e.g. after web fonts finish loading). */
   invalidateAll(): void {
     this.generation += 1;
+    this.map.clear();
     this.dragBackdropKey = "";
+    this.macroTile = null;
   }
 
   clearDragBackdrop(): void {
     this.dragBackdropKey = "";
+  }
+
+  clearMacroTile(): void {
+    this.macroTile = null;
+  }
+
+  get cachedBitmapCount(): number {
+    return this.map.size;
+  }
+
+  hasCachedShape(el: JevElement): boolean {
+    return this.map.has(el);
+  }
+
+  private getLru(el: JevElement): CachedElementBitmap | undefined {
+    const hit = this.map.get(el);
+    if (!hit) return undefined;
+    // Promote on access so active viewport elements stay resident
+    this.map.delete(el);
+    this.map.set(el, hit);
+    return hit;
+  }
+
+  private setLru(el: JevElement, entry: CachedElementBitmap): void {
+    if (this.map.has(el)) {
+      this.map.delete(el);
+    } else if (this.map.size >= MAX_CACHED_ELEMENT_BITMAPS) {
+      const oldest = this.map.keys().next().value;
+      if (oldest !== undefined) this.map.delete(oldest);
+    }
+    this.map.set(el, entry);
   }
 
   getOrCreateShape(
@@ -386,7 +442,7 @@ export class ElementBitmapCache {
     }
   ): CachedElementBitmap | null {
     const key = `${this.generation}|${opts.theme}|${opts.renderStyle}|${opts.isSelected ? 1 : 0}|${opts.isBeingReplaced ? 1 : 0}|${opts.isEditing ? 1 : 0}|${opts.forkActive ? 1 : 0}|${el.width}x${el.height}`;
-    const prev = this.map.get(el);
+    const prev = this.getLru(el);
     const shouldRegenerateZoom =
       prev &&
       Math.abs(prev.zoomValue - opts.zoom) > 1e-4 &&
@@ -414,6 +470,7 @@ export class ElementBitmapCache {
     const pxW = Math.max(1, Math.ceil(worldWidth * effectiveScale));
     const pxH = Math.max(1, Math.ceil(worldHeight * effectiveScale));
 
+    if (!prev && typeof document === "undefined") return null;
     const canvas = prev?.canvas ?? document.createElement("canvas");
     canvas.width = pxW;
     canvas.height = pxH;
@@ -468,7 +525,7 @@ export class ElementBitmapCache {
       dpr: opts.dpr,
       cacheKey: key,
     };
-    this.map.set(el, entry);
+    this.setLru(el, entry);
     return entry;
   }
 
@@ -485,7 +542,7 @@ export class ElementBitmapCache {
   ): CachedElementBitmap | null {
     if (!dr.points || dr.points.length < 2) return null;
     const key = `${this.generation}|fd|${opts.theme}|${opts.isSelected ? 1 : 0}|${dr.points.length}`;
-    const prev = this.map.get(dr);
+    const prev = this.getLru(dr);
     const shouldRegenerateZoom =
       prev &&
       Math.abs(prev.zoomValue - opts.zoom) > 1e-4 &&
@@ -511,6 +568,7 @@ export class ElementBitmapCache {
     const rawScale = opts.zoom * opts.dpr;
     const effectiveScale = Math.min(rawScale, MAX_OFFSCREEN_DIM / Math.max(1, worldWidth, worldHeight));
 
+    if (!prev && typeof document === "undefined") return null;
     const canvas = prev?.canvas ?? document.createElement("canvas");
     canvas.width = Math.max(1, Math.ceil(worldWidth * effectiveScale));
     canvas.height = Math.max(1, Math.ceil(worldHeight * effectiveScale));
@@ -542,9 +600,24 @@ export class ElementBitmapCache {
       dpr: opts.dpr,
       cacheKey: key,
     };
-    this.map.set(dr, entry);
+    this.setLru(dr, entry);
     return entry;
   }
+}
+
+export interface CanvasRenderMetrics {
+  lodMode: SemanticLodMode;
+  zoom: number;
+  totalElements: number;
+  visibleFrames: number;
+  visibleShapes: number;
+  visibleArrows: number;
+  visibleFreedraws: number;
+  visibleTotal: number;
+  drawCalls: number;
+  macroCacheHit: boolean;
+  rtreeQueryMs: number;
+  renderMs: number;
 }
 
 export interface StaticSceneState {
@@ -566,9 +639,15 @@ export interface StaticSceneState {
   editingId: string | null;
   forkActive: boolean;
   shouldCacheIgnoreZoom: boolean;
+  /** True while pan/zoom gesture is actively moving: switches smoothing to fast bilinear and budgets new bitmaps. */
+  isViewportMoving?: boolean;
   dragOverrides: Map<string, ElementBox> | null;
   fonts: CanvasFonts;
   cache: ElementBitmapCache;
+  spatialIndex?: BoardSpatialIndex | null;
+  sceneRevision?: number;
+  /** Benchmark / debugging flag to disable LOD switching and force detail pass. */
+  disableMacroLod?: boolean;
 }
 
 interface CachedArrowRender {
@@ -677,7 +756,8 @@ function isBoxVisible(
  * During active drag/resize, caches all unaffected elements in an offscreen backdrop so pointermove only blits
  * the 1 backdrop + the dragged element(s) and their directly connected arrows.
  */
-export function renderStaticScene(ctx: CanvasRenderingContext2D, st: StaticSceneState): void {
+export function renderStaticScene(ctx: CanvasRenderingContext2D, st: StaticSceneState): CanvasRenderMetrics {
+  const renderStartMs = typeof performance !== "undefined" ? performance.now() : 0;
   const { width, height, dpr, viewport, theme, renderStyle, fonts, cache } = st;
   const paper = BOARD_PAPER[theme];
   const accentColor = theme === "midnight" ? "#F0643E" : "#D94E28";
@@ -686,9 +766,198 @@ export function renderStaticScene(ctx: CanvasRenderingContext2D, st: StaticScene
   const viewTop = -viewport.y / viewport.zoom;
   const viewRight = viewLeft + width / viewport.zoom;
   const viewBottom = viewTop + height / viewport.zoom;
+  const viewBounds: SpatialBBox = {
+    minX: viewLeft,
+    minY: viewTop,
+    maxX: viewRight,
+    maxY: viewBottom,
+  };
 
+  const totalElements = st.frames.length + st.arrows.length + st.freedraws.length + st.shapes.length;
+  const lodMode: SemanticLodMode = st.disableMacroLod ? "detail" : resolveLodMode(viewport.zoom);
   const isDragging = Boolean(st.dragOverrides && st.dragOverrides.size > 0);
 
+  // R-Tree frustum culling: O(log N + K) instead of scanning all N elements every frame
+  const qStart = typeof performance !== "undefined" ? performance.now() : 0;
+  const cullPad = lodMode === "macro" ? Math.max(120, 48 / Math.max(0.02, viewport.zoom)) : 120;
+  const visible = st.spatialIndex
+    ? st.spatialIndex.queryViewportBuckets(viewBounds, cullPad, st.dragOverrides)
+    : {
+        frames: st.frames,
+        arrows: st.arrows,
+        freedraws: st.freedraws,
+        shapes: st.shapes,
+        markdownNodes: [],
+        totalVisible: totalElements,
+      };
+  const rtreeQueryMs = typeof performance !== "undefined" ? performance.now() - qStart : 0;
+
+  // MACRO SEMANTIC LOD (`zoom < 0.35`): tone-batched Canvas2D + overscan world-space tile cache
+  if (lodMode === "macro") {
+    cache.clearDragBackdrop();
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = paper;
+    ctx.fillRect(0, 0, width, height);
+    drawDotGrid(ctx, width, height, viewport, theme);
+
+    let drawCalls = 1;
+    let macroCacheHit = false;
+    const canUseMacroTile =
+      !isDragging &&
+      typeof document !== "undefined" &&
+      visible.totalVisible >= MACRO_TILE_CACHE_ELEMENT_THRESHOLD;
+
+    if (canUseMacroTile) {
+      const selectedKey = st.selectedSet.size > 0 ? Array.from(st.selectedSet).sort().join(",") : "";
+      const sceneKey = `${st.sceneRevision ?? totalElements}|${theme}|${renderStyle}|${st.forkActive ? 1 : 0}|${selectedKey}`;
+      const tile = cache.macroTile;
+      const zoomRatio = tile ? tile.zoom / viewport.zoom : 0;
+      const withinZoomBand = st.shouldCacheIgnoreZoom
+        ? zoomRatio >= 0.45 && zoomRatio <= 2.2
+        : zoomRatio >= 0.82 && zoomRatio <= 1.22;
+      const coversViewport =
+        tile !== null &&
+        tile.sceneKey === sceneKey &&
+        tile.dpr === dpr &&
+        withinZoomBand &&
+        viewLeft >= tile.worldLeft - 1 &&
+        viewTop >= tile.worldTop - 1 &&
+        viewRight <= tile.worldLeft + tile.worldWidth + 1 &&
+        viewBottom <= tile.worldTop + tile.worldHeight + 1;
+
+      if (coversViewport && tile) {
+        macroCacheHit = true;
+        ctx.save();
+        ctx.translate(viewport.x, viewport.y);
+        ctx.scale(viewport.zoom, viewport.zoom);
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = st.shouldCacheIgnoreZoom || st.isViewportMoving ? "low" : "high";
+        ctx.drawImage(tile.canvas, tile.worldLeft, tile.worldTop, tile.worldWidth, tile.worldHeight);
+        ctx.restore();
+        drawCalls += 1;
+      } else {
+        // Rasterize an overscan tile (1.6x viewport) in exact world coordinates
+        const vw = viewRight - viewLeft;
+        const vh = viewBottom - viewTop;
+        const padX = vw * 0.3;
+        const padY = vh * 0.3;
+        const tileWorldLeft = viewLeft - padX;
+        const tileWorldTop = viewTop - padY;
+        const tileWorldW = vw + padX * 2;
+        const tileWorldH = vh + padY * 2;
+
+        const desiredPxW = Math.ceil(tileWorldW * viewport.zoom * dpr);
+        const desiredPxH = Math.ceil(tileWorldH * viewport.zoom * dpr);
+        const scaleClamp = Math.min(1, MAX_MACRO_TILE_DIM / Math.max(1, desiredPxW, desiredPxH));
+        const pxW = Math.max(1, Math.round(desiredPxW * scaleClamp));
+        const pxH = Math.max(1, Math.round(desiredPxH * scaleClamp));
+        const tileScaleX = pxW / tileWorldW;
+        const tileScaleY = pxH / tileWorldH;
+
+        const tileCanvas = tile?.canvas ?? document.createElement("canvas");
+        if (tileCanvas.width !== pxW) tileCanvas.width = pxW;
+        if (tileCanvas.height !== pxH) tileCanvas.height = pxH;
+        const tctx = tileCanvas.getContext("2d");
+
+        const tileBuckets = st.spatialIndex
+          ? st.spatialIndex.queryViewportBuckets(
+              {
+                minX: tileWorldLeft,
+                minY: tileWorldTop,
+                maxX: tileWorldLeft + tileWorldW,
+                maxY: tileWorldTop + tileWorldH,
+              },
+              cullPad
+            )
+          : visible;
+
+        if (tctx) {
+          tctx.setTransform(1, 0, 0, 1, 0, 0);
+          tctx.clearRect(0, 0, pxW, pxH);
+          tctx.setTransform(
+            tileScaleX,
+            0,
+            0,
+            tileScaleY,
+            -tileWorldLeft * tileScaleX,
+            -tileWorldTop * tileScaleY
+          );
+          const stats = renderMacroLodScene(tctx, {
+            viewport: { x: 0, y: 0, zoom: viewport.zoom },
+            theme,
+            frames: tileBuckets.frames,
+            arrows: tileBuckets.arrows,
+            freedraws: tileBuckets.freedraws,
+            shapes: tileBuckets.shapes,
+            elementsById: st.elementsById,
+            arrowGeometries: st.arrowGeometries,
+            selectedSet: st.selectedSet,
+            dragOverrides: null,
+            monoFont: fonts.mono,
+          });
+          drawCalls += stats.drawCalls + 1;
+          cache.macroTile = {
+            canvas: tileCanvas,
+            worldLeft: tileWorldLeft,
+            worldTop: tileWorldTop,
+            worldWidth: tileWorldW,
+            worldHeight: tileWorldH,
+            zoom: viewport.zoom,
+            dpr,
+            sceneKey,
+          };
+
+          ctx.save();
+          ctx.translate(viewport.x, viewport.y);
+          ctx.scale(viewport.zoom, viewport.zoom);
+          ctx.imageSmoothingEnabled = true;
+          ctx.imageSmoothingQuality = "high";
+          ctx.drawImage(tileCanvas, tileWorldLeft, tileWorldTop, tileWorldW, tileWorldH);
+          ctx.restore();
+        }
+      }
+    } else {
+      ctx.save();
+      ctx.translate(viewport.x, viewport.y);
+      ctx.scale(viewport.zoom, viewport.zoom);
+      const stats = renderMacroLodScene(ctx, {
+        viewport,
+        theme,
+        frames: visible.frames,
+        arrows: visible.arrows,
+        freedraws: visible.freedraws,
+        shapes: visible.shapes,
+        elementsById: st.elementsById,
+        arrowGeometries: st.arrowGeometries,
+        selectedSet: st.selectedSet,
+        dragOverrides: st.dragOverrides,
+        monoFont: fonts.mono,
+      });
+      ctx.restore();
+      drawCalls += stats.drawCalls;
+    }
+
+    const renderMs = typeof performance !== "undefined" ? performance.now() - renderStartMs : 0;
+    return {
+      lodMode,
+      zoom: viewport.zoom,
+      totalElements,
+      visibleFrames: visible.frames.length,
+      visibleShapes: visible.shapes.length,
+      visibleArrows: visible.arrows.length,
+      visibleFreedraws: visible.freedraws.length,
+      visibleTotal: visible.totalVisible,
+      drawCalls,
+      macroCacheHit,
+      rtreeQueryMs,
+      renderMs,
+    };
+  }
+
+  let drawCalls = 1;
+  // Cap brand-new offscreen RoughJS canvas allocations during active zoom gestures so crossing
+  // the 0.35 LOD threshold never stalls a single animation frame (progressive detail warm-up).
+  let gestureBitmapBudget = st.shouldCacheIgnoreZoom ? 10 : Number.MAX_SAFE_INTEGER;
   const blitShapeTo = (targetCtx: CanvasRenderingContext2D, rawEl: JevElement) => {
     const ov = st.dragOverrides?.get(rawEl.id);
     const drawX = ov ? ov.x : rawEl.x;
@@ -702,6 +971,23 @@ export function renderStaticScene(ctx: CanvasRenderingContext2D, st: StaticScene
       ov && (ov.width !== rawEl.width || ov.height !== rawEl.height)
         ? { ...rawEl, width: ov.width, height: ov.height }
         : rawEl;
+
+    const alreadyCached = cache.hasCachedShape(elForRender);
+    if (!alreadyCached && gestureBitmapBudget <= 0) {
+      // Lightweight exact-position fallback silhouette until the next frame or zoom settle
+      const pal = getTonePalette(rawEl.tone, theme);
+      targetCtx.save();
+      targetCtx.fillStyle = pal.fillSolid;
+      targetCtx.strokeStyle = st.selectedSet.has(rawEl.id) ? accentColor : pal.stroke;
+      targetCtx.lineWidth = 1.4;
+      drawRoundedRectPath(targetCtx, drawX, drawY, Math.max(2, drawW), Math.max(2, drawH), 8);
+      targetCtx.fill();
+      targetCtx.stroke();
+      targetCtx.restore();
+      drawCalls += 1;
+      return;
+    }
+    if (!alreadyCached) gestureBitmapBudget -= 1;
 
     const bmp = cache.getOrCreateShape(elForRender, {
       theme,
@@ -725,6 +1011,7 @@ export function renderStaticScene(ctx: CanvasRenderingContext2D, st: StaticScene
       bmp.worldWidth,
       bmp.worldHeight
     );
+    drawCalls += 1;
   };
 
   let effectiveMap = st.elementsById;
@@ -783,6 +1070,7 @@ export function renderStaticScene(ctx: CanvasRenderingContext2D, st: StaticScene
       if (arrow.dashed && arrowStyle === "clean") targetCtx.setLineDash([6, 5]);
       else targetCtx.setLineDash([]);
       targetCtx.stroke(getPath2D(p.d));
+      drawCalls += 1;
     }
     targetCtx.setLineDash([]);
     drawArrowMarkers(targetCtx, markers.start, markers.end, stroke, paper, isSelected ? 1.85 : 1.45);
@@ -796,7 +1084,7 @@ export function renderStaticScene(ctx: CanvasRenderingContext2D, st: StaticScene
   };
 
   const drawFreedrawsTo = (targetCtx: CanvasRenderingContext2D) => {
-    for (const dr of st.freedraws) {
+    for (const dr of visible.freedraws) {
       const bmp = cache.getOrCreateFreedraw(dr, {
         theme,
         accentColor,
@@ -812,6 +1100,7 @@ export function renderStaticScene(ctx: CanvasRenderingContext2D, st: StaticScene
         continue;
       }
       targetCtx.drawImage(bmp.canvas, worldX, worldY, bmp.worldWidth, bmp.worldHeight);
+      drawCalls += 1;
     }
   };
 
@@ -846,14 +1135,14 @@ export function renderStaticScene(ctx: CanvasRenderingContext2D, st: StaticScene
         bctx.scale(viewport.zoom, viewport.zoom);
         bctx.imageSmoothingEnabled = true;
         bctx.imageSmoothingQuality = "high";
-        for (const el of st.frames) {
+        for (const el of visible.frames) {
           if (!moving.has(el.id)) blitShapeTo(bctx, el);
         }
-        for (const arrow of st.arrows) {
+        for (const arrow of visible.arrows) {
           if (!isMovingArrow(arrow)) drawArrowTo(bctx, arrow, false);
         }
         drawFreedrawsTo(bctx);
-        for (const el of st.shapes) {
+        for (const el of visible.shapes) {
           if (!moving.has(el.id)) blitShapeTo(bctx, el);
         }
         bctx.restore();
@@ -864,6 +1153,7 @@ export function renderStaticScene(ctx: CanvasRenderingContext2D, st: StaticScene
     // 1-call pixel-aligned blit of all unaffected elements + dot grid
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.drawImage(backdrop, 0, 0);
+    drawCalls += 1;
 
     // Draw ONLY the moving elements and their attached arrows
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -872,17 +1162,33 @@ export function renderStaticScene(ctx: CanvasRenderingContext2D, st: StaticScene
     ctx.scale(viewport.zoom, viewport.zoom);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = "low";
-    for (const el of st.frames) {
-      if (moving.has(el.id)) blitShapeTo(ctx, el);
+    for (const id of moving.keys()) {
+      const el = st.elementsById.get(id);
+      if (el && isContainerKind(el.kind)) blitShapeTo(ctx, el);
     }
-    for (const arrow of st.arrows) {
+    for (const arrow of visible.arrows) {
       if (isMovingArrow(arrow)) drawArrowTo(ctx, arrow, true);
     }
-    for (const el of st.shapes) {
-      if (moving.has(el.id)) blitShapeTo(ctx, el);
+    for (const id of moving.keys()) {
+      const el = st.elementsById.get(id);
+      if (el && isShapeElement(el) && !isContainerKind(el.kind)) blitShapeTo(ctx, el);
     }
     ctx.restore();
-    return;
+    const renderMs = typeof performance !== "undefined" ? performance.now() - renderStartMs : 0;
+    return {
+      lodMode,
+      zoom: viewport.zoom,
+      totalElements,
+      visibleFrames: visible.frames.length,
+      visibleShapes: visible.shapes.length,
+      visibleArrows: visible.arrows.length,
+      visibleFreedraws: visible.freedraws.length,
+      visibleTotal: visible.totalVisible,
+      drawCalls,
+      macroCacheHit: false,
+      rtreeQueryMs,
+      renderMs,
+    };
   }
 
   cache.clearDragBackdrop();
@@ -897,21 +1203,36 @@ export function renderStaticScene(ctx: CanvasRenderingContext2D, st: StaticScene
   ctx.translate(viewport.x, viewport.y);
   ctx.scale(viewport.zoom, viewport.zoom);
   ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = st.shouldCacheIgnoreZoom ? "low" : "high";
+  ctx.imageSmoothingQuality = st.shouldCacheIgnoreZoom || st.isViewportMoving ? "low" : "high";
 
-  // 1. Containers (frames, zones, fragments)
-  for (const el of st.frames) blitShapeTo(ctx, el);
+  // 1. Culled containers (frames, zones, fragments)
+  for (const el of visible.frames) blitShapeTo(ctx, el);
 
-  // 2. Arrows
-  for (const arrow of st.arrows) drawArrowTo(ctx, arrow, false);
+  // 2. Culled arrows
+  for (const arrow of visible.arrows) drawArrowTo(ctx, arrow, false);
 
-  // 3. Freedraw strokes
+  // 3. Culled freedraw strokes
   drawFreedrawsTo(ctx);
 
-  // 4. Shapes
-  for (const el of st.shapes) blitShapeTo(ctx, el);
+  // 4. Culled shapes
+  for (const el of visible.shapes) blitShapeTo(ctx, el);
 
   ctx.restore();
+  const renderMs = typeof performance !== "undefined" ? performance.now() - renderStartMs : 0;
+  return {
+    lodMode,
+    zoom: viewport.zoom,
+    totalElements,
+    visibleFrames: visible.frames.length,
+    visibleShapes: visible.shapes.length,
+    visibleArrows: visible.arrows.length,
+    visibleFreedraws: visible.freedraws.length,
+    visibleTotal: visible.totalVisible,
+    drawCalls,
+    macroCacheHit: false,
+    rtreeQueryMs,
+    renderMs,
+  };
 }
 
 export interface InteractiveSceneState {
@@ -987,20 +1308,28 @@ export function renderInteractiveScene(ctx: CanvasRenderingContext2D, st: Intera
     ctx.restore();
   }
 
-  // 2. Container resize handles
-  for (const rawEl of st.frames) {
-    if (!st.selectedSet.has(rawEl.id)) continue;
-    const el = resolveWithOverride(rawEl, st.dragOverrides);
-    ctx.save();
-    ctx.fillStyle = accentColor;
-    drawRoundedRectPath(ctx, el.x + el.width - 6, el.y + el.height - 6, 12, 12, 3);
-    ctx.fill();
-    ctx.restore();
-  }
+  // 2 & 3. O(selected + hovered) interactive overlays (never scans all 10K elements on pointermove)
+  const interactiveIds = new Set<string>(st.selectedIds);
+  if (st.hoveredId) interactiveIds.add(st.hoveredId);
+  if (st.drag?.hoverTargetId) interactiveIds.add(st.drag.hoverTargetId);
+  const showDetailHandles = viewport.zoom >= LOD_MACRO_ZOOM_THRESHOLD;
 
-  // 3. Shape selection rings, connect glows, resize handles, edge handles
-  for (const rawEl of st.shapes) {
+  for (const id of interactiveIds) {
+    const rawEl = st.elementsById.get(id);
+    if (!rawEl || !isShapeElement(rawEl)) continue;
     const isSelected = st.selectedSet.has(rawEl.id);
+
+    if (isContainerKind(rawEl.kind)) {
+      if (!isSelected) continue;
+      const el = resolveWithOverride(rawEl, st.dragOverrides);
+      ctx.save();
+      ctx.fillStyle = accentColor;
+      drawRoundedRectPath(ctx, el.x + el.width - 6, el.y + el.height - 6, 12, 12, 3);
+      ctx.fill();
+      ctx.restore();
+      continue;
+    }
+
     const isHovered = rawEl.id === st.hoveredId;
     const isConnectTarget = st.drag?.hoverTargetId === rawEl.id;
     if (!isSelected && !isHovered && !isConnectTarget) continue;
@@ -1021,13 +1350,13 @@ export function renderInteractiveScene(ctx: CanvasRenderingContext2D, st: Intera
       ctx.save();
       ctx.strokeStyle = accentColor;
       ctx.globalAlpha = 0.45;
-      ctx.lineWidth = 1.25;
-      ctx.setLineDash([4, 4]);
+      ctx.lineWidth = Math.max(1.25, 1.5 / viewport.zoom);
+      ctx.setLineDash([4 / Math.min(1, viewport.zoom), 4 / Math.min(1, viewport.zoom)]);
       drawRoundedRectPath(ctx, el.x - 5, el.y - 5, el.width + 10, el.height + 10, 14);
       ctx.stroke();
       ctx.restore();
 
-      if (st.primarySelectedId === el.id) {
+      if (st.primarySelectedId === el.id && showDetailHandles) {
         ctx.save();
         ctx.fillStyle = accentColor;
         ctx.strokeStyle = theme === "midnight" ? "#11151D" : "#FFFFFF";
@@ -1039,7 +1368,7 @@ export function renderInteractiveScene(ctx: CanvasRenderingContext2D, st: Intera
       }
     }
 
-    if ((isSelected || isHovered) && !st.forkActive && st.tool === "select" && el.kind !== "text") {
+    if (showDetailHandles && (isSelected || isHovered) && !st.forkActive && st.tool === "select" && el.kind !== "text") {
       const handleFill = theme === "midnight" ? "#181D28" : "#FFFDF8";
       ctx.save();
       ctx.fillStyle = handleFill;
@@ -1289,11 +1618,13 @@ export function renderInteractiveScene(ctx: CanvasRenderingContext2D, st: Intera
     ctx.restore();
   }
 
-  // 6. Multi-selection group bounding box
+  // 6. Multi-selection group bounding box (O(selected) lookup via elementsById)
   if (st.selectedIds.length > 1) {
-    const selectedEls = st.elements
-      .filter((e) => st.selectedSet.has(e.id))
-      .map((e) => resolveWithOverride(e, st.dragOverrides));
+    const selectedEls: JevElement[] = [];
+    for (let i = 0; i < st.selectedIds.length; i++) {
+      const item = st.elementsById.get(st.selectedIds[i]);
+      if (item) selectedEls.push(resolveWithOverride(item, st.dragOverrides));
+    }
     const groupBounds = computeBounds(selectedEls);
     if (groupBounds) {
       ctx.save();

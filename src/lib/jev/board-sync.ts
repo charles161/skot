@@ -501,6 +501,58 @@ export function applyLocalElementsChange(
   tombstoneHorizonRev: number;
   tombstoneHorizonAt: number;
 } {
+  // Fast O(changed) path for in-place moves/edits on large boards (avoids 25K Map/Set allocations)
+  if (prevElements.length === nextElements.length && prevElements.length > 500) {
+    let idsAligned = true;
+    const changedIndices: number[] = [];
+    for (let i = 0; i < prevElements.length; i++) {
+      const p = prevElements[i];
+      const n = nextElements[i];
+      if (p === n) continue;
+      if (p.id !== n.id) {
+        idsAligned = false;
+        break;
+      }
+      if (!elementsContentEqual(p, n)) {
+        changedIndices.push(i);
+      }
+    }
+    if (idsAligned) {
+      if (changedIndices.length === 0) {
+        return {
+          elements: prevElements,
+          tombstones: prevTombstones,
+          tombstoneHorizonRev: prevHorizonRev,
+          tombstoneHorizonAt: opts?.prevHorizonAt ?? 0,
+        };
+      }
+      const stamped = prevElements.slice();
+      for (let k = 0; k < changedIndices.length; k++) {
+        const idx = changedIndices[k];
+        const prevEl = prevElements[idx];
+        const el = nextElements[idx];
+        const nextRev = Math.max(
+          (prevEl.rev ?? 0) + 1,
+          el.rev ?? 1,
+          prevHorizonRev + 1
+        );
+        const nextTs = Math.max(now, (prevEl.updatedAt ?? 0) + 1);
+        stamped[idx] = {
+          ...el,
+          rev: nextRev,
+          updatedAt: nextTs,
+          updatedBy: peerId,
+        };
+      }
+      return {
+        elements: stamped,
+        tombstones: prevTombstones,
+        tombstoneHorizonRev: prevHorizonRev,
+        tombstoneHorizonAt: opts?.prevHorizonAt ?? 0,
+      };
+    }
+  }
+
   const prevById = new Map(prevElements.map((e) => [e.id, e]));
   const nextIds = new Set<string>();
   const tombstones: TombstoneMap = { ...prevTombstones };

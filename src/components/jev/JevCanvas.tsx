@@ -26,12 +26,9 @@ import {
   distanceBetween,
   getEdgeHandles,
   getElementCenter,
-  getElementRect,
   isShapeElement,
   makeSeed,
   pointOnEdgeHandle,
-  pointToArrowDistance,
-  rectsOverlap,
   resolveArrowEndpoints,
   uid,
   type ArrowGeometry,
@@ -45,8 +42,14 @@ import {
   renderStaticScene,
   resolveCanvasFonts,
   type CanvasFonts,
+  type CanvasRenderMetrics,
   type SkotSceneSnapshot,
 } from "@/lib/jev/canvas-renderer";
+import { LOD_MACRO_ZOOM_THRESHOLD } from "@/lib/jev/lod-renderer";
+import { IncrementalSceneIndex } from "@/lib/jev/scene-index";
+import type { LayoutMode } from "@/lib/jev/layout-engine";
+import type { WorkerLayoutRunResult } from "@/lib/jev/worker-layout";
+import type { IdbBoardStats, IdbLoadResult } from "@/lib/jev/idb-store";
 import {
   BoardTheme,
   ElementBox,
@@ -65,12 +68,43 @@ interface SafariGestureEvent extends Event {
   clientY?: number;
 }
 
+export interface SkotPerfStats {
+  totalElements: number;
+  totalNodes: number;
+  totalEdges: number;
+  totalFrames: number;
+  totalMarkdownNodes: number;
+  mountedMarkdownDomNodes: number;
+  domNodeCount: number;
+  svgNodeCount: number;
+  rtreeHeight: number;
+  rtreeNodeCount: number;
+  cachedBitmaps: number;
+  lastRender: CanvasRenderMetrics | null;
+}
+
+export interface SkotDebugHandle {
+  getSceneSnapshot: () => SkotSceneSnapshot;
+  getViewport: () => Viewport;
+  setViewport: (vp: Viewport) => void;
+  getPerfStats: () => SkotPerfStats;
+  setDisableMacroLod: (disabled: boolean) => void;
+  runWorkerLayout?: (
+    mode?: LayoutMode,
+    subsetNodeCount?: number
+  ) => Promise<Omit<WorkerLayoutRunResult, "elements">>;
+  idbBench?: {
+    saveDelta: () => Promise<{ deltaBytes: number; durationMs: number; compacted: boolean }>;
+    compact: () => Promise<{ compactedOps: number; snapshotBytes: number; durationMs: number }>;
+    reloadFromIdb: () => Promise<Omit<IdbLoadResult, "snapshot"> & { restoredElements: number }>;
+    getStats: () => Promise<IdbBoardStats>;
+    measureSyncJsonBaseline: () => { jsonBytes: number; stringifyMs: number; parseMs: number };
+  };
+}
+
 declare global {
   interface Window {
-    __skotDebug?: {
-      getSceneSnapshot: () => SkotSceneSnapshot;
-      getViewport: () => Viewport;
-    };
+    __skotDebug?: SkotDebugHandle;
   }
 }
 
@@ -185,6 +219,7 @@ export const JevCanvas = React.memo(function JevCanvas({
   // Zero-React-commit interactive refs (drag, hover, snap guides, live drag boxes)
   const dragRef = useRef<DragState | null>(null);
   const dragOverridesRef = useRef<Map<string, ElementBox> | null>(null);
+  const marqueePreviewIdsRef = useRef<string[] | null>(null);
   const snapGuidesRef = useRef<SnapGuide[]>([]);
   const hoveredIdRef = useRef<string | null>(null);
   const isInteractingRef = useRef(false);
@@ -214,42 +249,42 @@ export const JevCanvas = React.memo(function JevCanvas({
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const primarySelectedId = selectedIds.length === 1 ? selectedIds[0] : null;
 
-  const elementsById = useMemo(
-    () => new Map(elements.map((e) => [e.id, e])),
-    [elements]
-  );
+  // Incremental scene index: single-node drag/edit updates ONLY O(changed) elements & attached arrows (<1ms at 10K nodes)
+  const [sceneIndex] = useState(() => new IncrementalSceneIndex());
+  const sceneRevision = useMemo(() => sceneIndex.sync(elements), [sceneIndex, elements]);
+  const {
+    elementsById,
+    arrowGeometries,
+    labelSpots,
+    frames,
+    arrows,
+    freedraws,
+    shapes,
+    markdownNodes,
+    spatialIndex,
+  } = sceneIndex;
 
   const ghostElementsMap = useMemo(() => {
+    if (!activePrediction) return elementsById;
     const map = new Map(elementsById);
-    if (activePrediction) {
-      if (activePrediction.patchElements) {
-        for (const patch of activePrediction.patchElements) {
-          const base = map.get(patch.id);
-          if (base) map.set(patch.id, { ...base, ...patch });
-        }
+    if (activePrediction.patchElements) {
+      for (const patch of activePrediction.patchElements) {
+        const base = map.get(patch.id);
+        if (base) map.set(patch.id, { ...base, ...patch });
       }
-      for (const ge of activePrediction.addElements) {
-        map.set(ge.id, ge);
-      }
+    }
+    for (const ge of activePrediction.addElements) {
+      map.set(ge.id, ge);
     }
     return map;
-  }, [elementsById, activePrediction]);
-
-  const arrowGeometries = useMemo(() => {
-    const computed = new Map<string, ArrowGeometry>();
-    for (const el of elements) {
-      if (el.kind === "arrow") computed.set(el.id, resolveArrowEndpoints(el, elementsById));
-    }
-    return computed;
-  }, [elements, elementsById]);
+  }, [elementsById, activePrediction, sceneRevision]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const arrowGeometry = useCallback(
     (arrow: JevElement): ArrowGeometry =>
       arrowGeometries.get(arrow.id) ?? resolveArrowEndpoints(arrow, elementsById),
-    [arrowGeometries, elementsById]
+    [arrowGeometries, elementsById, sceneRevision] // eslint-disable-line react-hooks/exhaustive-deps
   );
 
-  const labelSpots = useMemo(() => layoutArrowLabels(elements, elementsById), [elements, elementsById]);
   const ghostLabelSpots = useMemo(() => {
     const ghosts = (activePrediction?.addElements ?? []).filter((e) => e.kind === "arrow");
     return ghosts.length > 0 ? layoutArrowLabels([...elements, ...ghosts], ghostElementsMap) : null;
@@ -265,23 +300,8 @@ export const JevCanvas = React.memo(function JevCanvas({
     [removedGhostKey] // eslint-disable-line react-hooks/exhaustive-deps
   );
 
-  const { frames, arrows, freedraws, shapes, markdownNodes } = useMemo(() => {
-    const f: JevElement[] = [];
-    const a: JevElement[] = [];
-    const d: JevElement[] = [];
-    const s: JevElement[] = [];
-    const m: JevElement[] = [];
-    for (const e of elements) {
-      if (isContainerKind(e.kind)) f.push(e);
-      else if (e.kind === "arrow") a.push(e);
-      else if (e.kind === "freedraw") d.push(e);
-      else if (isShapeElement(e)) {
-        s.push(e);
-        if (e.kind === "markdown") m.push(e);
-      }
-    }
-    return { frames: f, arrows: a, freedraws: d, shapes: s, markdownNodes: m };
-  }, [elements]);
+  const disableMacroLodRef = useRef(false);
+  const lastRenderMetricsRef = useRef<CanvasRenderMetrics | null>(null);
 
   // Keep latest scene props in a ref so the RAF paint loop reads fresh data with zero closure churn
   const scenePropsRef = useRef({
@@ -290,6 +310,9 @@ export const JevCanvas = React.memo(function JevCanvas({
     arrows,
     freedraws,
     shapes,
+    markdownNodes,
+    spatialIndex,
+    sceneRevision,
     elementsById,
     arrowGeometries,
     labelSpots,
@@ -313,6 +336,9 @@ export const JevCanvas = React.memo(function JevCanvas({
     arrows,
     freedraws,
     shapes,
+    markdownNodes,
+    spatialIndex,
+    sceneRevision,
     elementsById,
     arrowGeometries,
     labelSpots,
@@ -347,7 +373,11 @@ export const JevCanvas = React.memo(function JevCanvas({
     }
     const mdLayer = markdownLayerRef.current;
     if (mdLayer) {
-      mdLayer.style.transform = `translate3d(${vp.x}px, ${vp.y}px, 0) scale(${vp.zoom})`;
+      const hideAtMacro = vp.zoom < LOD_MACRO_ZOOM_THRESHOLD && !disableMacroLodRef.current;
+      mdLayer.style.display = hideAtMacro ? "none" : "";
+      if (!hideAtMacro) {
+        mdLayer.style.transform = `translate3d(${vp.x}px, ${vp.y}px, 0) scale(${vp.zoom})`;
+      }
     }
   }, []);
 
@@ -365,7 +395,7 @@ export const JevCanvas = React.memo(function JevCanvas({
       const staticCanvas = staticCanvasRef.current;
       const ctx = staticCanvas?.getContext("2d", { alpha: false });
       if (ctx && cacheRef.current) {
-        renderStaticScene(ctx, {
+        lastRenderMetricsRef.current = renderStaticScene(ctx, {
           width,
           height,
           dpr,
@@ -384,17 +414,24 @@ export const JevCanvas = React.memo(function JevCanvas({
           editingId: sp.editingId,
           forkActive: sp.forkActive,
           shouldCacheIgnoreZoom: shouldCacheIgnoreZoomRef.current,
+          isViewportMoving: viewportDirtyRef.current,
           dragOverrides: dragOverridesRef.current,
           fonts: fontsRef.current,
           cache: cacheRef.current,
+          spatialIndex: sp.spatialIndex,
+          sceneRevision: sp.sceneRevision,
+          disableMacroLod: disableMacroLodRef.current,
         });
       }
     }
 
     if (dirtyInteractiveRef.current) {
       dirtyInteractiveRef.current = false;
+      const liveSelIds = marqueePreviewIdsRef.current ?? sp.selectedIds;
+      const liveSelSet = marqueePreviewIdsRef.current ? new Set(liveSelIds) : sp.selectedSet;
+      const livePrimaryId = liveSelIds.length === 1 ? liveSelIds[0] : null;
       const hasInteractive =
-        sp.selectedIds.length > 0 ||
+        liveSelIds.length > 0 ||
         Boolean(hoveredIdRef.current) ||
         Boolean(sp.activePrediction) ||
         snapGuidesRef.current.length > 0 ||
@@ -419,9 +456,9 @@ export const JevCanvas = React.memo(function JevCanvas({
             elementsById: sp.elementsById,
             ghostElementsMap: sp.ghostElementsMap,
             ghostLabelSpots: sp.ghostLabelSpots,
-            selectedIds: sp.selectedIds,
-            selectedSet: sp.selectedSet,
-            primarySelectedId: sp.primarySelectedId,
+            selectedIds: liveSelIds,
+            selectedSet: liveSelSet,
+            primarySelectedId: livePrimaryId,
             hoveredId: hoveredIdRef.current,
             forkActive: sp.forkActive,
             activePrediction: sp.activePrediction,
@@ -492,12 +529,12 @@ export const JevCanvas = React.memo(function JevCanvas({
     };
   }, [schedulePaint]);
 
-  // Repaint StaticCanvas ONLY when static board content/styling changes (never on Thought Bar typing / ghost / peer / tool changes)
+  // Repaint StaticCanvas ONLY when static board content/styling changes (never on Thought Bar typing / ghost / peer / tool changes).
+  // On large spatial boards (>500 elements), selection rings live solely on Layer 2 InteractiveCanvas for <16ms click INP.
   useEffect(() => {
     schedulePaint(true, false);
   }, [
     elements,
-    selectedIds,
     theme,
     renderStyle,
     editingId,
@@ -505,6 +542,12 @@ export const JevCanvas = React.memo(function JevCanvas({
     removedGhostKey,
     schedulePaint,
   ]);
+
+  useEffect(() => {
+    if (elements.length <= 500) {
+      schedulePaint(true, false);
+    }
+  }, [selectedIds, elements.length, schedulePaint]);
 
   // Repaint InteractiveCanvas when ghosts, selection overlays, peers, or tool change
   useEffect(() => {
@@ -538,10 +581,48 @@ export const JevCanvas = React.memo(function JevCanvas({
     };
   }, []);
 
-  // Expose read-only scene snapshot for Playwright verification & accessibility tooling
+  // Expose read-only scene snapshot & spatial perf telemetry for Playwright verification & benchmarks
   useEffect(() => {
+    const prev = window.__skotDebug;
     window.__skotDebug = {
+      ...prev,
       getViewport: () => ({ ...liveViewportRef.current }),
+      setViewport: (next: Viewport) => {
+        liveViewportRef.current = { ...next };
+        viewportDirtyRef.current = false;
+        shouldCacheIgnoreZoomRef.current = false;
+        onViewportChangeRef.current({ ...next });
+        schedulePaint(true, true);
+      },
+      setDisableMacroLod: (disabled: boolean) => {
+        disableMacroLodRef.current = disabled;
+        cacheRef.current?.clearMacroTile();
+        schedulePaint(true, true);
+      },
+      getPerfStats: (): SkotPerfStats => {
+        const sp = scenePropsRef.current;
+        const idxStats = sp.spatialIndex.stats();
+        const container = containerRef.current;
+        const mountedMarkdownDomNodes = container
+          ? container.querySelectorAll('[data-kind="markdown"]').length
+          : 0;
+        const domNodeCount = container ? container.querySelectorAll("*").length : 0;
+        const svgNodeCount = container ? container.querySelectorAll("svg, svg *").length : 0;
+        return {
+          totalElements: sp.elements.length,
+          totalNodes: sp.shapes.length,
+          totalEdges: sp.arrows.length,
+          totalFrames: sp.frames.length,
+          totalMarkdownNodes: sp.markdownNodes.length,
+          mountedMarkdownDomNodes,
+          domNodeCount,
+          svgNodeCount,
+          rtreeHeight: idxStats.height,
+          rtreeNodeCount: idxStats.nodeCount,
+          cachedBitmaps: cacheRef.current?.cachedBitmapCount ?? 0,
+          lastRender: lastRenderMetricsRef.current ? { ...lastRenderMetricsRef.current } : null,
+        };
+      },
       getSceneSnapshot: () => {
         const sp = scenePropsRef.current;
         return buildSceneSnapshot({
@@ -562,7 +643,7 @@ export const JevCanvas = React.memo(function JevCanvas({
     return () => {
       delete window.__skotDebug;
     };
-  }, []);
+  }, [schedulePaint]);
 
   const flushViewportToReact = useCallback(() => {
     if (reactSyncTimerRef.current !== null) {
@@ -663,46 +744,9 @@ export const JevCanvas = React.memo(function JevCanvas({
 
   const findShapeAtPoint = useCallback(
     (pt: Point, ignoreId?: string): JevElement | null => {
-      for (let i = elements.length - 1; i >= 0; i--) {
-        const el = elements[i];
-        if (el.id === ignoreId || !isShapeElement(el) || isContainerKind(el.kind)) continue;
-        if (
-          pt.x >= el.x - 4 &&
-          pt.x <= el.x + el.width + 4 &&
-          pt.y >= el.y - 4 &&
-          pt.y <= el.y + el.height + 4
-        ) {
-          return el;
-        }
-      }
-      for (let i = elements.length - 1; i >= 0; i--) {
-        const arr = elements[i];
-        if (arr.id === ignoreId || arr.kind !== "arrow") continue;
-        if (pointToArrowDistance(pt, arrowGeometry(arr)) < 12) return arr;
-      }
-      for (let i = elements.length - 1; i >= 0; i--) {
-        const dr = elements[i];
-        if (dr.id === ignoreId || dr.kind !== "freedraw" || !dr.points) continue;
-        if (dr.points.some((p) => distanceBetween(p, pt) < 14)) return dr;
-      }
-      for (let i = elements.length - 1; i >= 0; i--) {
-        const f = elements[i];
-        if (f.id === ignoreId || !isContainerKind(f.kind)) continue;
-        const inOuter =
-          pt.x >= f.x - 6 &&
-          pt.x <= f.x + f.width + 6 &&
-          pt.y >= f.y - 6 &&
-          pt.y <= f.y + f.height + 6;
-        const inInner =
-          pt.x >= f.x + 16 &&
-          pt.x <= f.x + f.width - 16 &&
-          pt.y >= f.y + 34 &&
-          pt.y <= f.y + f.height - 16;
-        if (inOuter && !inInner) return f;
-      }
-      return null;
+      return spatialIndex.hitTest(pt, arrowGeometry, ignoreId);
     },
-    [elements, arrowGeometry]
+    [spatialIndex, arrowGeometry]
   );
 
   const findResizeHandleAtPoint = useCallback(
@@ -1046,7 +1090,7 @@ export const JevCanvas = React.memo(function JevCanvas({
           width: resizeTarget.width,
           height: resizeTarget.height,
         },
-        preDragElements: elements.map((item) => ({ ...item })),
+        preDragElements: elements,
         dragStartSyncGeneration: remoteSyncGenerationRef?.current ?? 0,
         currentWorld: world,
         movedEnough: false,
@@ -1113,7 +1157,7 @@ export const JevCanvas = React.memo(function JevCanvas({
             height: hit.height,
           },
           originBoxes,
-          preDragElements: elements.map((el) => ({ ...el })),
+          preDragElements: elements,
           dragStartSyncGeneration: remoteSyncGenerationRef?.current ?? 0,
           currentWorld: world,
           movedEnough: false,
@@ -1198,37 +1242,18 @@ export const JevCanvas = React.memo(function JevCanvas({
 
       const matched = new Set<string>(drag.initialSelectedIds ?? []);
       if (marqueeRect.width > 4 || marqueeRect.height > 4) {
-        for (const el of elements) {
-          if (isShapeElement(el)) {
-            if (rectsOverlap(marqueeRect, getElementRect(el), 0)) matched.add(el.id);
-          } else if (el.kind === "arrow") {
-            const { start, end } = arrowGeometry(el);
-            const arrowRect = {
-              x: Math.min(start.x, end.x),
-              y: Math.min(start.y, end.y),
-              width: Math.max(1, Math.abs(end.x - start.x)),
-              height: Math.max(1, Math.abs(end.y - start.y)),
-            };
-            if (rectsOverlap(marqueeRect, arrowRect, 0)) matched.add(el.id);
-          } else if (el.kind === "freedraw" && el.points && el.points.length > 0) {
-            if (
-              el.points.some(
-                (p) =>
-                  p.x >= marqueeRect.x &&
-                  p.x <= marqueeRect.x + marqueeRect.width &&
-                  p.y >= marqueeRect.y &&
-                  p.y <= marqueeRect.y + marqueeRect.height
-              )
-            ) {
-              matched.add(el.id);
-            }
-          }
-        }
+        const hits = spatialIndex.queryMarquee(marqueeRect, arrowGeometry);
+        for (let i = 0; i < hits.length; i++) matched.add(hits[i]);
       }
       const nextIds = Array.from(matched);
-      const sameSel =
-        nextIds.length === selectedIds.length && nextIds.every((id, i) => id === selectedIds[i]);
-      if (!sameSel) onSelectIds(nextIds);
+      if (elements.length > 500) {
+        // Zero-React-commit marquee preview on large boards; commit final selection on pointerup
+        marqueePreviewIdsRef.current = nextIds;
+      } else {
+        const sameSel =
+          nextIds.length === selectedIds.length && nextIds.every((id, i) => id === selectedIds[i]);
+        if (!sameSel) onSelectIds(nextIds);
+      }
       schedulePaint(false, true);
       return;
     }
@@ -1251,8 +1276,16 @@ export const JevCanvas = React.memo(function JevCanvas({
         const cx = nextX + drag.originBox.width / 2;
         const cy = nextY + drag.originBox.height / 2;
 
-        for (const other of elements) {
-          if (movingIds.has(other.id) || !isShapeElement(other) || isContainerKind(other.kind)) continue;
+        const vp = liveViewportRef.current;
+        const { width: vw, height: vh } = sizeRef.current;
+        const viewBounds = {
+          minX: -vp.x / vp.zoom,
+          minY: -vp.y / vp.zoom,
+          maxX: (-vp.x + vw) / vp.zoom,
+          maxY: (-vp.y + vh) / vp.zoom,
+        };
+        const snapCandidates = spatialIndex.querySnapCandidates(cx, cy, 10, movingIds, viewBounds);
+        for (const other of snapCandidates) {
           const oc = getElementCenter(other);
           if (Math.abs(cy - oc.y) < 10) {
             snapDy = Math.round(oc.y - drag.originBox.height / 2 - drag.originBox.y);
@@ -1334,11 +1367,19 @@ export const JevCanvas = React.memo(function JevCanvas({
     const drag = dragRef.current;
     if (!drag) return;
     const overrides = dragOverridesRef.current;
+    const pendingMarqueeIds = marqueePreviewIdsRef.current;
     dragRef.current = null;
     dragOverridesRef.current = null;
+    marqueePreviewIdsRef.current = null;
     snapGuidesRef.current = [];
     setContainerCursor(defaultCursorForTool());
     if (!editingId) updateInteracting(false);
+
+    if (drag.mode === "marquee" && pendingMarqueeIds !== null) {
+      onSelectIds(pendingMarqueeIds);
+      schedulePaint(false, true);
+      return;
+    }
 
     if (drag.mode === "pan") {
       flushViewportToReact();
@@ -1354,12 +1395,15 @@ export const JevCanvas = React.memo(function JevCanvas({
       const origin = drag.originBox;
       const now = Date.now();
       const nextElements = onElementsChange(
-        (prev) =>
-          prev.map((el) => {
+        (prev) => {
+          const next = prev.slice();
+          for (let i = 0; i < next.length; i++) {
+            const el = next[i];
             const ov = overrides.get(el.id);
-            if (!ov) return el;
-            return { ...el, x: ov.x, y: ov.y, updatedAt: now };
-          }),
+            if (ov) next[i] = { ...el, x: ov.x, y: ov.y, updatedAt: now };
+          }
+          return next;
+        },
         {
           recordUndo: !remoteChangedMidDrag,
           undoSnapshot: remoteChangedMidDrag ? undefined : drag.preDragElements,
@@ -1543,6 +1587,7 @@ export const JevCanvas = React.memo(function JevCanvas({
     const drag = dragRef.current;
     dragRef.current = null;
     dragOverridesRef.current = null;
+    marqueePreviewIdsRef.current = null;
     snapGuidesRef.current = [];
     setContainerCursor(defaultCursorForTool());
     if (!editingId) updateInteracting(false);
@@ -1605,6 +1650,22 @@ export const JevCanvas = React.memo(function JevCanvas({
   const editingElement = editingId ? elementsById.get(editingId) : null;
   const activeVp = viewportDirtyRef.current ? liveViewportRef.current : viewport;
 
+  // R-Tree viewport culling for HTML Markdown overlay (0 DOM nodes at macro LOD zoom < 0.35)
+  const visibleMarkdownNodes = useMemo(() => {
+    if (markdownNodes.length === 0) return [];
+    if (activeVp.zoom < LOD_MACRO_ZOOM_THRESHOLD) return [];
+    if (markdownNodes.length <= 16) return markdownNodes;
+    const { width, height } = sizeRef.current;
+    const viewLeft = -activeVp.x / activeVp.zoom;
+    const viewTop = -activeVp.y / activeVp.zoom;
+    const viewRight = viewLeft + width / activeVp.zoom;
+    const viewBottom = viewTop + height / activeVp.zoom;
+    return spatialIndex.queryViewportBuckets(
+      { minX: viewLeft, minY: viewTop, maxX: viewRight, maxY: viewBottom },
+      320
+    ).markdownNodes;
+  }, [markdownNodes, spatialIndex, activeVp]);
+
   return (
     <div
       ref={containerRef}
@@ -1640,8 +1701,8 @@ export const JevCanvas = React.memo(function JevCanvas({
         className="pointer-events-none absolute inset-0 h-full w-full"
       />
 
-      {/* Layer 3: Lightweight HTML overlay ONLY for interactive Markdown cards (0 DOM nodes on standard boards) */}
-      {markdownNodes.length > 0 && (
+      {/* Layer 3: R-Tree culled HTML overlay ONLY for visible interactive Markdown cards at detail zoom */}
+      {visibleMarkdownNodes.length > 0 && (
         <div
           ref={markdownLayerRef}
           className="pointer-events-none absolute inset-0"
@@ -1650,7 +1711,7 @@ export const JevCanvas = React.memo(function JevCanvas({
             transform: `translate3d(${activeVp.x}px, ${activeVp.y}px, 0) scale(${activeVp.zoom})`,
           }}
         >
-          {markdownNodes.map((el) => {
+          {visibleMarkdownNodes.map((el) => {
             if (editingId === el.id) return null;
             const pal = getTonePalette(el.tone, theme);
             return (
