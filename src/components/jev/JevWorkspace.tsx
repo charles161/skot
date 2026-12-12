@@ -1503,7 +1503,7 @@ export function JevWorkspace({ packChips = true, collabEnabled = true }: JevWork
     collabRef.current = collab;
 
     const periodicSnapshotTimer = window.setInterval(() => {
-      if (largeBoardModeRef.current || elementsRef.current.length > MAX_BOARD_ELEMENTS) return;
+      if (largeBoardModeRef.current) return;
       const now = Date.now();
       const currentState: BoardSyncState = {
         elements: elementsRef.current,
@@ -1544,10 +1544,11 @@ export function JevWorkspace({ packChips = true, collabEnabled = true }: JevWork
     };
   }, [importPending, boardPage, fitToView, rankWithTypeSafeJev, getHistory, restorePractice, showBoardNotice]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Persist quietly: standard boards use localStorage BoardSaver; large spatial boards use async IndexedDB delta compaction
+  // Persist quietly: standard boards (including legacy/restored >500 localStorage boards) use BoardSaver;
+  // large spatial boards (?bench / largeBoardMode) use async IndexedDB binary delta compaction.
   useEffect(() => {
     if (!roomId || !canPersistRef.current) return;
-    if (largeBoardModeRef.current || elements.length > MAX_BOARD_ELEMENTS) {
+    if (largeBoardModeRef.current) {
       const timer = window.setTimeout(() => {
         const store = idbStoreRef.current;
         if (!store) return;
