@@ -49,6 +49,10 @@ import {
   zoomKeyAction,
 } from "@/lib/jev/viewport-zoom";
 import {
+  classifyWorkspaceGesture,
+  classifyWorkspaceWheel,
+} from "@/lib/jev/viewport-scroll-lock";
+import {
   computeBoardDelta,
   isEmptyDelta,
   mergeDelta,
@@ -199,7 +203,7 @@ import { StarterBoardsMenuItems } from "./StarterBoardsPicker";
 import { findStarterBoard } from "@/lib/jev/starter-boards";
 import { ForkHud } from "./ForkHud";
 import { ForkPressureStep } from "./ForkPressureStep";
-import { JevCanvas } from "./JevCanvas";
+import { JevCanvas, type CanvasViewportInputHandle } from "./JevCanvas";
 import { MissingBoard } from "./MissingBoard";
 import { MoreShapesButton } from "./MoreShapesMenu";
 import { BoardsMenuItems, MyBoardsDialog } from "./MyBoards";
@@ -254,7 +258,7 @@ const ToolDockMemo = React.memo(function ToolDockMemo({
   return (
     <nav
       aria-label="Drawing tools"
-      className="jev-glass pointer-events-auto order-3 mx-auto flex max-w-[calc(100vw-24px)] items-center gap-0.5 overflow-x-auto rounded-2xl p-1 shadow-sm sm:order-2 sm:mx-0 sm:max-w-[calc(100vw-420px)] lg:max-w-[calc(100vw-480px)]"
+      className="jev-glass pointer-events-auto order-3 mx-auto flex max-w-[calc(100vw-24px)] touch-pan-x overscroll-x-contain items-center gap-0.5 overflow-x-auto rounded-2xl p-1 shadow-sm sm:order-2 sm:mx-0 sm:max-w-[calc(100vw-420px)] lg:max-w-[calc(100vw-480px)]"
     >
       {TOOLS.map((t) => {
         const active = tool === t.id;
@@ -317,7 +321,7 @@ const RightStudioControlsMemo = React.memo(function RightStudioControlsMemo({
   onOpenShare: () => void;
 }) {
   return (
-    <div className="jev-glass pointer-events-auto order-2 flex max-w-[calc(100vw-24px)] shrink-0 items-center gap-1 rounded-2xl p-1.5 shadow-sm sm:order-3">
+    <div className="jev-glass pointer-events-auto order-2 flex max-w-[calc(100vw-24px)] shrink-0 touch-none items-center gap-1 rounded-2xl p-1.5 shadow-sm sm:order-3">
       {!aiQuiet && (
         <DropdownMenu>
           <DropdownMenuTrigger
@@ -561,6 +565,8 @@ interface JevWorkspaceProps {
 
 export function JevWorkspace({ packChips = true, collabEnabled = true }: JevWorkspaceProps = {}) {
   const collabEnabledRef = useRef(collabEnabled);
+  const workspaceRootRef = useRef<HTMLDivElement | null>(null);
+  const canvasViewportInputRef = useRef<CanvasViewportInputHandle | null>(null);
   const svgRef = useRef<SVGSVGElement | null>(null);
   const startInlineEditRef = useRef<((id: string, field?: EditField) => void) | null>(null);
   const thoughtInputRef = useRef<HTMLInputElement | null>(null);
@@ -3932,12 +3938,93 @@ export function JevWorkspace({ packChips = true, collabEnabled = true }: JevWork
     selectionTriggerRef.current?.setBusy(active);
   }, []);
 
+  const isWorkspaceViewportActive = !missingBoard && unreadableSave === null;
+
+  // Lock the workspace viewport against browser pinch-zoom & page/overlay scrolling while
+  // keeping explicitly scrollable drawers, dialogs, menus, panels, and editors scrollable.
+  useEffect(() => {
+    if (!isWorkspaceViewportActive || typeof window === "undefined") return;
+
+    const docEl = document.documentElement;
+    docEl.classList.add("skot-workspace-lock");
+    if (window.scrollX !== 0 || window.scrollY !== 0) {
+      window.scrollTo(0, 0);
+    }
+
+    const onWindowScroll = () => {
+      if (window.scrollX !== 0 || window.scrollY !== 0) {
+        window.scrollTo(0, 0);
+      }
+      if (docEl.scrollTop !== 0) docEl.scrollTop = 0;
+      if (docEl.scrollLeft !== 0) docEl.scrollLeft = 0;
+    };
+
+    const onWindowWheel = (e: WheelEvent) => {
+      if (e.defaultPrevented) return;
+      const action = classifyWorkspaceWheel(e.target, e, workspaceRootRef.current);
+      if (action === "native-scroll") return;
+      if (action === "block") {
+        e.preventDefault();
+        return;
+      }
+      if (canvasViewportInputRef.current) {
+        canvasViewportInputRef.current.handleWheel(e);
+      } else {
+        e.preventDefault();
+      }
+    };
+
+    const onWindowGestureStart = (e: Event) => {
+      if (e.defaultPrevented) return;
+      const action = classifyWorkspaceGesture(e.target);
+      if (action === "block" || !canvasViewportInputRef.current) {
+        e.preventDefault();
+        return;
+      }
+      canvasViewportInputRef.current.handleGestureStart(e);
+    };
+
+    const onWindowGestureChange = (e: Event) => {
+      if (e.defaultPrevented) return;
+      const action = classifyWorkspaceGesture(e.target);
+      if (action === "block" || !canvasViewportInputRef.current) {
+        e.preventDefault();
+        return;
+      }
+      canvasViewportInputRef.current.handleGestureChange(e);
+    };
+
+    const onWindowGestureEnd = (e: Event) => {
+      if (e.defaultPrevented) return;
+      const action = classifyWorkspaceGesture(e.target);
+      if (action === "block" || !canvasViewportInputRef.current) {
+        e.preventDefault();
+        return;
+      }
+      canvasViewportInputRef.current.handleGestureEnd(e);
+    };
+
+    window.addEventListener("scroll", onWindowScroll, { passive: true });
+    window.addEventListener("wheel", onWindowWheel, { passive: false });
+    window.addEventListener("gesturestart", onWindowGestureStart, { passive: false });
+    window.addEventListener("gesturechange", onWindowGestureChange, { passive: false });
+    window.addEventListener("gestureend", onWindowGestureEnd, { passive: false });
+    return () => {
+      docEl.classList.remove("skot-workspace-lock");
+      window.removeEventListener("scroll", onWindowScroll);
+      window.removeEventListener("wheel", onWindowWheel);
+      window.removeEventListener("gesturestart", onWindowGestureStart);
+      window.removeEventListener("gesturechange", onWindowGestureChange);
+      window.removeEventListener("gestureend", onWindowGestureEnd);
+    };
+  }, [isWorkspaceViewportActive]);
+
   if (missingBoard) return <MissingBoard board={missingBoard} />;
   if (unreadableSave !== null) return <UnreadableBoard raw={unreadableSave} />;
 
   return (
     <AiQuietContext value={aiQuiet}>
-    <div className="relative h-dvh w-full overflow-hidden">
+    <div ref={workspaceRootRef} className="fixed inset-0 h-dvh w-screen overflow-hidden overscroll-none">
       {/* Screen-reader live status regions for Fork, Morph & recovery feedback */}
       <div
         role="status"
@@ -3960,6 +4047,7 @@ export function JevWorkspace({ packChips = true, collabEnabled = true }: JevWork
       <JevCanvas
         svgRef={svgRef}
         startEditRef={startInlineEditRef}
+        viewportInputRef={canvasViewportInputRef}
         remoteSyncGenerationRef={remoteSyncGenerationRef}
         elements={elements}
         selectedIds={selectedIds}
@@ -4007,7 +4095,7 @@ export function JevWorkspace({ packChips = true, collabEnabled = true }: JevWork
       {/* TOP FLOATING STUDIO BAR */}
       <header className="pointer-events-none fixed inset-x-0 top-0 z-20 flex flex-wrap items-center justify-between gap-2 p-3 sm:flex-nowrap sm:items-start sm:p-4">
         {/* Left: Explicit ≡ Menu, Skot Wordmark, Boards, New & Practice */}
-        <div className="jev-glass pointer-events-auto order-1 flex max-w-[calc(100vw-24px)] shrink-0 items-center gap-1.5 rounded-2xl px-2 py-1.5 shadow-sm sm:gap-2 sm:px-2.5">
+        <div className="jev-glass pointer-events-auto order-1 flex max-w-[calc(100vw-24px)] shrink-0 touch-none items-center gap-1.5 rounded-2xl px-2 py-1.5 shadow-sm sm:gap-2 sm:px-2.5">
           <DropdownMenu>
             <DropdownMenuTrigger
               data-testid="topbar-menu-btn"
@@ -4559,7 +4647,7 @@ export function JevWorkspace({ packChips = true, collabEnabled = true }: JevWork
       <div
         role="group"
         aria-label="Canvas zoom controls"
-        className="jev-glass fixed bottom-4 right-4 z-20 hidden items-center gap-1 rounded-xl p-1 shadow-sm lg:flex"
+        className="jev-glass fixed bottom-4 right-4 z-20 hidden touch-none items-center gap-1 rounded-xl p-1 shadow-sm lg:flex"
       >
         <button
           type="button"

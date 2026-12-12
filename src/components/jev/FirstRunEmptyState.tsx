@@ -83,7 +83,11 @@ export function FirstRunEmptyState({
       aria-label="Start sketching on Skot"
       className="pointer-events-none fixed inset-x-0 bottom-[84px] top-[120px] z-10 flex items-center justify-center px-3 sm:bottom-24 sm:top-20 sm:px-6"
     >
-      <div className="pointer-events-auto flex max-h-full w-full max-w-[min(780px,calc(100vw-24px))] flex-col items-center overflow-y-auto py-2">
+      <div
+        className={`${
+          examplesOpen ? "pointer-events-auto overscroll-contain overflow-y-auto" : "pointer-events-none"
+        } flex max-h-full w-full max-w-[min(780px,calc(100vw-24px))] flex-col items-center py-2`}
+      >
         <div
           className="jev-reveal mb-5 flex flex-col items-center text-center sm:mb-7"
           style={{ animationDelay: "0ms" }}
@@ -101,7 +105,7 @@ export function FirstRunEmptyState({
             <button
               type="button"
               onClick={() => setExamplesOpen(true)}
-              className="jev-glass mt-4 inline-flex min-h-[40px] items-center gap-1.5 rounded-full px-4 py-1.5 text-[12.5px] font-semibold text-foreground shadow-xs transition-colors hover:border-[#D94E28]/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              className="jev-glass pointer-events-auto mt-4 inline-flex min-h-[40px] items-center gap-1.5 rounded-full px-4 py-1.5 text-[12.5px] font-semibold text-foreground shadow-xs transition-colors hover:border-[#D94E28]/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
             >
               <IconSpark className="h-3.5 w-3.5 text-[#C2411D] dark:text-[#FF8562]" aria-hidden="true" />
               Examples

@@ -102,6 +102,13 @@
   body {
     overscroll-behavior: none;
   }
+  html.skot-workspace-lock,
+  html.skot-workspace-lock body {
+    overflow: hidden;
+    overscroll-behavior: none;
+    height: 100%;
+    width: 100%;
+  }
   body {
     @apply bg-background text-foreground font-sans;
   }

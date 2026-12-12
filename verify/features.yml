@@ -709,6 +709,17 @@ features:
       - src/components/jev/JevWorkspace.tsx
       - src/brand/icons/index.tsx
 
+  - id: viewport-overlay-scroll-lock
+    title: "Scrolling or pinching over blank-sheet, toolbar, ThoughtBar or zoom overlays locks the page viewport (visualViewport.scale === 1, scroll 0, HUD bars pinned) while scrollable dialogs/drawers/editors still scroll"
+    check: viewport-overlay-scroll-lock
+    prod: true
+    sources:
+      - src/lib/jev/viewport-scroll-lock.ts
+      - src/components/jev/JevWorkspace.tsx
+      - src/components/jev/JevCanvas.tsx
+      - src/components/jev/FirstRunEmptyState.tsx
+      - src/app/globals.css
+
 internal:
   - path: src/app/api/health/route.ts
     reason: Ops health probe; the gate uses it to wait for `next start`, nobody sees it.

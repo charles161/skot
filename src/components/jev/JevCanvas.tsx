@@ -108,9 +108,17 @@ declare global {
   }
 }
 
+export interface CanvasViewportInputHandle {
+  handleWheel: (e: WheelEvent) => void;
+  handleGestureStart: (e: Event) => void;
+  handleGestureChange: (e: Event) => void;
+  handleGestureEnd: (e: Event) => void;
+}
+
 interface JevCanvasProps {
   svgRef?: React.RefObject<SVGSVGElement | null>;
   startEditRef?: React.MutableRefObject<((id: string, field?: EditField) => void) | null>;
+  viewportInputRef?: React.MutableRefObject<CanvasViewportInputHandle | null>;
   remoteSyncGenerationRef?: React.RefObject<number>;
   elements: JevElement[];
   selectedIds: string[];
@@ -171,6 +179,7 @@ const REACT_VIEWPORT_SYNC_DELAY_MS = 160;
 
 export const JevCanvas = React.memo(function JevCanvas({
   startEditRef,
+  viewportInputRef,
   remoteSyncGenerationRef,
   elements,
   selectedIds,
@@ -912,9 +921,15 @@ export const JevCanvas = React.memo(function JevCanvas({
 
     const handleWheel = (e: WheelEvent) => {
       const target = e.target as HTMLElement | null;
-      if (target?.closest('[data-testid="markdown-editor"]')) return;
-      const mdScroll = target?.closest('[data-markdown-scroll="1"]') as HTMLElement | null;
-      if (mdScroll && mdScroll.scrollHeight > mdScroll.clientHeight) return;
+      const isZoom = e.ctrlKey || e.metaKey;
+      if (target?.closest('[data-testid="markdown-editor"]')) {
+        if (isZoom) e.preventDefault();
+        return;
+      }
+      if (!isZoom) {
+        const mdScroll = target?.closest('[data-markdown-scroll="1"]') as HTMLElement | null;
+        if (mdScroll && mdScroll.scrollHeight > mdScroll.clientHeight) return;
+      }
       e.preventDefault();
 
       const origin = getContainerOrigin();
@@ -932,12 +947,16 @@ export const JevCanvas = React.memo(function JevCanvas({
     const onGestureStart = (raw: Event) => {
       const e = raw as SafariGestureEvent;
       e.preventDefault();
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-testid="markdown-editor"]')) return;
       gestureInitialScaleRef.current = liveViewportRef.current.zoom;
     };
 
     const onGestureChange = (raw: Event) => {
       const e = raw as SafariGestureEvent;
       e.preventDefault();
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('[data-testid="markdown-editor"]')) return;
       const initialScale = gestureInitialScaleRef.current;
       if (!initialScale || !Number.isFinite(e.scale) || e.scale <= 0) return;
       const origin = getContainerOrigin();
@@ -956,19 +975,29 @@ export const JevCanvas = React.memo(function JevCanvas({
       containerRectRef.current = null;
     };
 
+    if (viewportInputRef) {
+      viewportInputRef.current = {
+        handleWheel,
+        handleGestureStart: onGestureStart,
+        handleGestureChange: onGestureChange,
+        handleGestureEnd: onGestureEnd,
+      };
+    }
+
     node.addEventListener("wheel", handleWheel, { passive: false });
     node.addEventListener("gesturestart", onGestureStart, { passive: false });
     node.addEventListener("gesturechange", onGestureChange, { passive: false });
     node.addEventListener("gestureend", onGestureEnd, { passive: false });
     window.addEventListener("resize", invalidateRect);
     return () => {
+      if (viewportInputRef) viewportInputRef.current = null;
       node.removeEventListener("wheel", handleWheel);
       node.removeEventListener("gesturestart", onGestureStart);
       node.removeEventListener("gesturechange", onGestureChange);
       node.removeEventListener("gestureend", onGestureEnd);
       window.removeEventListener("resize", invalidateRect);
     };
-  }, [getContainerOrigin, scheduleLiveViewport]);
+  }, [getContainerOrigin, scheduleLiveViewport, viewportInputRef]);
 
   const setContainerCursor = useCallback((cursor: string) => {
     const node = containerRef.current;

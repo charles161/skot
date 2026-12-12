@@ -74,7 +74,7 @@ function SavedCopies({ getStorage, roomId, onRestore }: Omit<RestoreCopyDialogPr
 export function RestoreCopyDialog({ open, onOpenChange, ...list }: RestoreCopyDialogProps) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[calc(100dvh-2rem)] grid-cols-1 overflow-y-auto sm:max-w-md">
+      <DialogContent className="max-h-[calc(100dvh-2rem)] grid-cols-1 overscroll-contain overflow-y-auto sm:max-w-md">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 pr-8 text-base">
             <IconReset className="h-4 w-4 text-[#C2411D] dark:text-[#FF8562]" aria-hidden="true" />

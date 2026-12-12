@@ -15,7 +15,7 @@ interface PracticePickerProps {
 export function PracticePicker({ open, onOpenChange, boardHasContent, onStart }: PracticePickerProps) {
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-lg">
+      <DialogContent className="max-h-[calc(100dvh-2rem)] overscroll-contain overflow-y-auto sm:max-w-lg">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-base">
             <IconTarget className="h-4 w-4 text-[#C2411D] dark:text-[#FF8562]" aria-hidden="true" />

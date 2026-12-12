@@ -129,7 +129,7 @@ export function ShareP2PDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-h-[90dvh] max-w-[calc(100vw-24px)] overflow-y-auto rounded-2xl border-border bg-card p-4 sm:max-w-lg sm:p-6">
+      <DialogContent className="max-h-[90dvh] max-w-[calc(100vw-24px)] overscroll-contain overflow-y-auto rounded-2xl border-border bg-card p-4 sm:max-w-lg sm:p-6">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-base font-semibold sm:text-lg">
             <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-[#0F766E]/15 text-[#0F766E] dark:text-[#34D399]">

@@ -188,10 +188,10 @@ export function MarkdownNodeEditor({
           onPaste={handlePaste}
           placeholder={"Paste from Notion or write Markdown…\n\n# Heading\n**bold** · *italic* · `code`\n- [ ] Task item"}
           style={{ minHeight: `${Math.max(168, minHeight - 76)}px` }}
-          className="block w-full resize-y bg-transparent px-3 py-2.5 font-mono text-[12px] leading-[1.55] text-foreground caret-[#D94E28] outline-none placeholder:text-muted-foreground/60"
+          className="block w-full resize-y overscroll-contain bg-transparent px-3 py-2.5 font-mono text-[12px] leading-[1.55] text-foreground caret-[#D94E28] outline-none placeholder:text-muted-foreground/60"
         />
       ) : (
-        <div style={{ height: `${Math.max(180, minHeight - 76)}px` }} className="overflow-y-auto">
+        <div style={{ height: `${Math.max(180, minHeight - 76)}px` }} className="overscroll-contain overflow-y-auto">
           <MarkdownNodeView
             element={previewElement}
             palette={palette}

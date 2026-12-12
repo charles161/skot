@@ -101,7 +101,7 @@ export function PracticeReviewPanel({ review, prompt, pending, activeCommentId, 
       </header>
 
       {detailsOpen && (
-        <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-2.5">
+        <div className="min-h-0 flex-1 overscroll-contain overflow-y-auto px-3.5 py-2.5">
           <ul aria-label="Rubric" className="space-y-1.5">
             {review.lines.map((line) => (
               <li key={line.key} className="flex items-start gap-2.5">

@@ -120,7 +120,7 @@ export function PacksPanel({ pack, onPackChange, onClose, onPlace, onStarter }: 
           ))}
         </div>
 
-        <div role="tabpanel" aria-label={`${active.title} pack`} className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto p-2">
+        <div role="tabpanel" aria-label={`${active.title} pack`} className="flex min-h-0 flex-1 flex-col gap-2 overscroll-contain overflow-y-auto p-2">
           <p className="px-1 font-mono text-[9.5px] font-semibold uppercase tracking-[0.12em] text-muted-foreground">
             Click to add · drag onto the canvas
           </p>

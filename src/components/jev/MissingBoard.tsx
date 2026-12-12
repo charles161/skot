@@ -8,7 +8,7 @@ import { MyBoardsButton } from "./MyBoards";
 /** Shown in place of a board this browser doesn't have. Nothing here makes storage for it. */
 export function MissingBoard({ board }: { board: MissingBoardInfo }) {
   return (
-    <main className="flex min-h-dvh w-full items-center justify-center bg-background p-6 text-foreground">
+    <main className="flex h-dvh w-full items-center justify-center overflow-y-auto bg-background p-6 text-foreground">
       <div role="alert" className="w-full max-w-md rounded-2xl border border-border bg-card p-6 shadow-sm">
         <h1 className="flex items-center gap-2 font-editorial text-xl font-semibold">
           <IconWarning className="h-5 w-5 shrink-0 text-[#C2411D] dark:text-[#FF8562]" aria-hidden="true" />

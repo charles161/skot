@@ -59,7 +59,7 @@ export function PracticeHud({ prompt, session, now, reviewPending, onPause, onRe
         </button>
 
         {briefOpen && (
-          <div className="mt-2 max-h-[38dvh] overflow-y-auto pr-0.5 sm:max-h-[calc(100dvh-280px)]">
+          <div className="mt-2 max-h-[38dvh] overscroll-contain overflow-y-auto pr-0.5 sm:max-h-[calc(100dvh-280px)]">
             <p className="text-[12px] leading-snug text-foreground/90">{prompt.brief}</p>
             <h3 className="mt-2.5 font-mono text-[9.5px] font-semibold uppercase tracking-[0.1em] text-muted-foreground">
               Functional, to pin down
